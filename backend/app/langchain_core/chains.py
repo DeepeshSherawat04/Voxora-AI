@@ -143,4 +143,4 @@ if __name__ == "__main__":
         history=[],
         customer_text="price kya hai?",
     )
-    print(turn)a
+    print(turn)
