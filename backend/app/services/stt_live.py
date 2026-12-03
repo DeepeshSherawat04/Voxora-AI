@@ -6,6 +6,12 @@ Partials are forwarded as they arrive; a final transcript marks the end of the
 customer's turn, so the agent can reply immediately.
 
 Needs a recent SDK:  pip install -U sarvamai
+
+Stricter-recognition defaults (override any of them with env values in backend/.env / Render):
+    STT_THRESHOLD=0.65       VAD sensitivity: higher = less sensitive to noise
+    STT_MIN_SPEECH_MS=400    ignore bursts shorter than this (keyboard, cough)
+    STT_SILENCE_MS=900       silence that ends a turn
+    STT_KEYTERMS=...         comma-separated words the recogniser should favour
 """
 import asyncio
 import json
@@ -19,10 +25,20 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Defaults used when the setting is not defined in app.config / env.
+DEFAULT_THRESHOLD = 0.65
+DEFAULT_MIN_SPEECH_MS = 400
+DEFAULT_SILENCE_MS = 900
+DEFAULT_KEYTERMS = "CloudDesk,Voxora,Aria,CRM,WhatsApp,pipeline,demo,Excel"
+
 # Sounds a noisy room produces; never worth a reply from the agent.
+# NOTE: real short answers ("ok", "okay", "yes", "haan", "theek hai", "achha") are deliberately
+# NOT in this list - the customer may genuinely say them in reply to the agent.
 _FILLERS = {"uh", "um", "umm", "uhh", "hmm", "hm", "mm", "mmm", "mhm", "ah", "aah",
-            "er", "erm", "huh", "ok", "okay", "k", "kk", "han", "haan", "achha",
-            "theek", "theek hai", "however", "so", "then", "and", "but", "well", "also", "anyway", "because", "yet", "now", "like", "the", "a"}
+            "er", "erm", "huh", "k", "kk",
+            # lone connectives are almost always a cut-off fragment or background chatter
+            "however", "so", "then", "and", "but", "well", "also", "anyway",
+            "because", "yet", "now", "like", "the", "a"}
 
 
 def _is_noise(text: str) -> bool:
@@ -106,17 +122,20 @@ class LiveSTT:
 
         client = AsyncSarvamAI(api_subscription_key=settings.SARVAM_API_KEY)
         base = dict(
-            language_code=settings.SARVAM_LANGUAGE,          # "en-IN" (or "auto")
+            language_code=settings.SARVAM_LANGUAGE,          # "en-IN" (or "auto" - see Sarvam docs)
             model=settings.SARVAM_STT_MODEL,                 # "saaras:v4"
             stream_type="fast",                              # lowest-latency partials
             endpointing="vad",
         )
         tuning = dict(
-            threshold=getattr(settings, "STT_THRESHOLD", 0.3),
-            silence_duration_ms=getattr(settings, "STT_SILENCE_MS", 1200),
-            min_speech_duration_ms=getattr(settings, "STT_MIN_SPEECH_MS", 250),
+            threshold=getattr(settings, "STT_THRESHOLD", DEFAULT_THRESHOLD),
+            silence_duration_ms=getattr(settings, "STT_SILENCE_MS", DEFAULT_SILENCE_MS),
+            min_speech_duration_ms=getattr(settings, "STT_MIN_SPEECH_MS", DEFAULT_MIN_SPEECH_MS),
         )
-        terms = [t.strip() for t in (getattr(settings, "STT_KEYTERMS", "") or "").split(",") if t.strip()]
+        keyterms_raw = getattr(settings, "STT_KEYTERMS", None)
+        if keyterms_raw is None:
+            keyterms_raw = DEFAULT_KEYTERMS
+        terms = [t.strip() for t in (keyterms_raw or "").split(",") if t.strip()]
         extras = {"keyterms": json.dumps(terms)} if terms else {}
 
         # Options, richest first. A failed connection drops to the next level; an SDK that rejects

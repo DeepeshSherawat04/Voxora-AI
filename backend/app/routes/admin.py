@@ -83,3 +83,6 @@ def admin_decision(call_id: str, body: ApprovalDecision, admin: dict = Depends(r
         return submit_decision(call_id, body.approved, body.feedback)
     except ValueError as err:
         raise HTTPException(status_code=409, detail=str(err))
+    except Exception as err:
+        logger.exception("decision failed for call %s", call_id)
+        raise HTTPException(status_code=500, detail=f"Could not send: {err}")

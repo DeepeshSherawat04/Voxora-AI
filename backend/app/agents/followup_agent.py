@@ -68,7 +68,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy, interrupt
 from pydantic import BaseModel, Field
 
-from app.agents.graph_utils import get_checkpointer, pending_interrupt
+from app.agents.graph_utils import get_checkpointer, pending_interrupt, checkpoint_db_url
 from app.langchain_core.chains import run_summary   # our LangChain summary chain
 from app.langchain_core.llm import add_retries, get_llm
 
@@ -775,7 +775,6 @@ def _thread_id(call_id: str) -> str:
 
 
 def get_followup_status(call_id: str) -> dict:
-    """What is happening with the follow-up of this call right now?"""
     graph = get_followup_graph()
     config = {"configurable": {"thread_id": _thread_id(call_id)}}
 
@@ -783,9 +782,26 @@ def get_followup_status(call_id: str) -> dict:
     if waiting:
         return {"call_id": call_id, "status": "waiting_for_approval", "draft": waiting}
 
-    values = graph.get_state(config).values
+    snapshot = graph.get_state(config)
+    values = snapshot.values
     if not values:
         return {"call_id": call_id, "status": "not_found"}
+
+    # approved, but a later step (send_email) crashed -> let the admin retry
+    if snapshot.next and values.get("approved") and not values.get("outcome"):
+        return {
+            "call_id": call_id, "status": "send_failed",
+            "events": values.get("events", []),
+            "draft": {
+                "to": values.get("customer_name", ""),
+                "to_email": values.get("customer_email", ""),
+                "subject": values.get("email_subject", ""),
+                "body": values.get("email_body", ""),
+                "fact_check": values.get("fact_check", "passed"),
+                "security_flag": values.get("security_flag", "clear"),
+                "security_reason": values.get("security_reason", ""),
+            },
+        }
     return {
         "call_id": call_id,
         "status": values.get("outcome", "running"),
@@ -794,33 +810,17 @@ def get_followup_status(call_id: str) -> dict:
     }
 
 
-def start_followup(call_id: str, customer_name: str, transcript: str, customer_email: str = "") -> dict:
-    """
-    Start the follow-up flow for one finished call.
-    It runs until the graph finishes or pauses at human_approval.
-    """
-    config = {
-        "configurable": {"thread_id": _thread_id(call_id)},
-        "run_name": "followup_agent",       # these two show up in LangSmith
-        "tags": ["followup"],
-    }
-    get_followup_graph().invoke(
-        {"call_id": call_id, "customer_name": customer_name,
-         "customer_email": customer_email, "transcript": transcript},
-        config,
-    )
-    return get_followup_status(call_id)
-
-
 def submit_decision(call_id: str, approved: bool, feedback: str = "") -> dict:
-    """The human answers the approval question. This RESUMES the paused graph."""
     graph = get_followup_graph()
     config = {"configurable": {"thread_id": _thread_id(call_id)}}
 
     if not pending_interrupt(graph, config):
+        snapshot = graph.get_state(config)
+        if approved and snapshot.next and snapshot.values.get("approved"):
+            graph.invoke(None, config)          # re-run the step that crashed
+            return get_followup_status(call_id)
         raise ValueError("This follow-up is not waiting for approval.")
 
-    # Command(resume=...) wakes the paused graph and hands the dict to interrupt().
     graph.invoke(Command(resume={"approved": approved, "feedback": feedback}), config)
     return get_followup_status(call_id)
 

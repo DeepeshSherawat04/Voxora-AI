@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import datetime
 
@@ -40,6 +41,31 @@ def _find_email(texts) -> str:
         if m:
             return m.group(0)
     return ""
+
+
+# ---------- junk-transcript filter ----------
+# Speech models "hallucinate" stock phrases on silence/noise (e.g. YouTube outros). Drop those, and
+# lines with no real letters/digits. Real short answers ("ok", "yes", "thank you", "bye") are kept.
+_JUNK_RE = re.compile(
+    r"thanks for watching|subscribe|subtitles? by|amara\.org|^[\W_]*$", re.IGNORECASE)
+
+
+def _is_noise_text(text: str, last_final: dict) -> bool:
+    """True if this final transcript is junk and must not reach the agent.
+
+    `last_final` is per-call state ({"text": str, "t": float}) used to drop an identical
+    transcript repeated within 2 seconds. Keeping it per call stops different callers
+    from affecting each other.
+    """
+    t = (text or "").strip()
+    if len(re.sub(r"[^A-Za-z\u0900-\u097F0-9]", "", t)) < 2:
+        return True
+    if _JUNK_RE.search(t):
+        return True
+    now = time.monotonic()
+    dup = t.lower() == last_final["text"] and now - last_final["t"] < 2.0
+    last_final["text"], last_final["t"] = t.lower(), now
+    return dup
 
 
 def _is_echo_of(text: str, last_ai: str) -> bool:
@@ -85,7 +111,7 @@ async def _finalize(
     agent: SalesAgent,
     db,
     websocket: WebSocket | None,
-    customer_email: str = "",          # NEW: email typed in the UI
+    customer_email: str = "",          # email typed in the UI
 ):
     """Generate AI summary, persist call, optionally notify the client."""
     summary = await asyncio.to_thread(agent.summarize_call)
@@ -137,7 +163,7 @@ async def _finalize(
                 str(call.id),
                 call.customer_name,
                 transcript_text,
-                customer_email,            # NEW: recipient address
+                customer_email,            # recipient address
             )
             print(f"[follow-up] call {call.id} -> {result['status']}")
         except Exception:
@@ -157,7 +183,8 @@ async def call_socket(websocket: WebSocket):
     call, agent, finalized = None, None, False
     live_stt = None                        # live (streaming) STT session
     turn_lock = asyncio.Lock()             # one customer turn at a time
-    customer_email = ""                    # NEW: kept in memory for this call
+    customer_email = ""                    # kept in memory for this call
+    last_final = {"text": "", "t": 0.0}    # per-call state for the duplicate-transcript filter
 
     try:
         while True:
@@ -190,7 +217,7 @@ async def call_socket(websocket: WebSocket):
                 call.customer_email = customer_email or None
                 db.commit()
 
-                # FIX: pass the form email to the agent, so it knows the email is already collected
+                # pass the form email to the agent, so it knows the email is already collected
                 agent = SalesAgent(customer_name=call.customer_name,
                                    language=call.language,
                                    customer_email=customer_email)
@@ -244,6 +271,10 @@ async def call_socket(websocket: WebSocket):
                 if not text:
                     await websocket.send_json({"type": "stt_empty"})
                     continue
+                if _is_noise_text(text, last_final):
+                    logger.info("noise text dropped: %r", text)
+                    await websocket.send_json({"type": "stt_empty"})
+                    continue
                 async with turn_lock:
                     await _handle_user_text(websocket, call, agent, db, text)
 
@@ -259,6 +290,13 @@ async def call_socket(websocket: WebSocket):
                     await websocket.send_json({"type": "stt_partial", "text": text})
 
                 async def _on_final(text: str) -> None:
+                    # Junk guard: hallucinated stock phrases, punctuation-only lines and
+                    # identical repeats within 2 s never reach the agent.
+                    if _is_noise_text(text, last_final):
+                        logger.info("noise text dropped: %r", text)
+                        await websocket.send_json({"type": "stt_empty"})
+                        return
+
                     # Echo guard: find what the agent said last...
                     last_ai = next((m["content"] for m in reversed(agent.history)
                                     if m["role"] == "assistant"), "")

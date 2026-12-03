@@ -21,6 +21,7 @@ async function request(apiFetch, path, opts) {
 
 const STATUS = {
   waiting_for_approval: ["Pending", "warning"],
+  send_failed: ["Send failed", "danger"],
   sent: ["Sent", "success"],
   rejected: ["Rejected", "danger"],
   blocked_security: ["Blocked", "danger"],
@@ -154,7 +155,7 @@ export default function AdminPage({ onBack }) {
   const c = sel?.call;
   const f = sel?.followup;
   const draft = f?.draft;
-  const pending = f?.status === "waiting_for_approval" && draft;
+  const pending = (f?.status === "waiting_for_approval" || f?.status === "send_failed") && draft;
   const reviewed = sel && reviewedId === c.id;
 
   return (

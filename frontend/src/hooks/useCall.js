@@ -22,7 +22,7 @@ const ALLOW_BROWSER_VOICE = false;  // false = never switch to the Chrome voice 
 // ---------- barge-in (customer interrupts the agent) ----------
 const BARGE_IN_ENABLED = true;  // set false if the agent keeps cutting itself off (speaker echo)
 const BARGE_MS = 350;           // customer must keep talking this long to count as an interruption
-const BARGE_MIN_RMS = 0.015;    // lower = easier to interrupt, but more echo false-triggers
+const BARGE_MIN_RMS = 0.02;     // was 0.015 - higher so background noise can't interrupt the agent
 const BARGE_WARMUP_MS = 400;    // learn the agent's echo level for this long before listening
 const BARGE_RING_MS = 700;      // audio kept from just BEFORE the interruption, so no words are lost
 
@@ -30,13 +30,14 @@ const BARGE_RING_MS = 700;      // audio kept from just BEFORE the interruption,
 // Only audio that sounds like the customer's voice is sent to STT; everything else is replaced by
 // silence. The gate adapts to the room (noise floor) and to how loudly THIS customer speaks, so
 // quieter background chatter / TV / keyboard noise is ignored.
+// If very quiet speech gets missed, lower GATE_OPEN_MIN_RMS to 0.012.
 const NOISE_GATE_ENABLED = true;
-const GATE_OPEN_MIN_RMS = 0.010;   // was 0.006 - never open below this
+const GATE_OPEN_MIN_RMS = 0.014;   // was 0.010 - never open below this
 const GATE_CLOSE_MIN_RMS = 0.004;
-const GATE_OPEN_MS = 150;          // was 60 - voice must persist this long to open (ignores taps/breaths)
+const GATE_OPEN_MS = 220;          // was 150 - voice must persist this long to open (ignores taps/breaths/coughs)
 const GATE_HANG_MS = 600;          // keep passing audio this long after voice drops (word endings)
 const GATE_PREROLL_MS = 300;       // audio from just before the gate opened (first syllable)
-const SPEAKER_LOCK = 0.3;          // background must be louder than 30% of the customer's own level
+const SPEAKER_LOCK = 0.4;          // was 0.3 - background must be louder than 40% of the customer's own level
 
 const WORKLET_SRC = `
 class Cap extends AudioWorkletProcessor {
@@ -285,7 +286,8 @@ export function useCall(onCallEnded) {
           channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,      // boosts quiet / distant speech
+          // boosts quiet / distant speech. If noise looks amplified in a quiet room, set to false.
+          autoGainControl: true,
         },
       });
     } catch {
@@ -366,7 +368,7 @@ export function useCall(onCallEnded) {
 
       if (mutedRef.current) {
         resetGate(); resetBarge();
-        return;                          
+        return;
       } else if (performance.now() < holdUntilRef.current) {
         resetGate(); resetBarge();
         emit(silence());
@@ -607,7 +609,7 @@ export function useCall(onCallEnded) {
             setTranscript((t) => [...t, msg]);
             setTyping(false);
             const speaking = chunks.length ? speakReply(chunks, urlPromises, id) : Promise.resolve();
-            // server asks to hang up after this goodbye (end_call comes inside the **reply packet)
+            // server asks to hang up after this goodbye (end_call comes inside the reply packet)
             if (msg.end_call) speaking.finally(() => setTimeout(() => endCallRef.current?.(), 500));
           });
         }
