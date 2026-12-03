@@ -1,3 +1,4 @@
+# email_server.py - MCP server for sending emails via Gmail SMTP
 """MCP server: gives the sales agent real email-sending ability."""
 import os, smtplib
 from email.message import EmailMessage

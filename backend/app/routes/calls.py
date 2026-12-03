@@ -68,7 +68,7 @@ async def _handle_user_text(websocket: WebSocket, call: Call, agent: SalesAgent,
     db.commit()
     await websocket.send_json({
         "type": "transcript", "sender": "customer", "text": text,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": _now_iso(),
     })
 
     reply = await asyncio.to_thread(agent.generate_reply, text)
@@ -76,7 +76,7 @@ async def _handle_user_text(websocket: WebSocket, call: Call, agent: SalesAgent,
     db.commit()
     await websocket.send_json({
         "type": "transcript", **reply,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": _now_iso(),
     })
 
 
@@ -124,6 +124,8 @@ async def _finalize(
             logger.info("follow-up recipient | spoken=%s | form=%s",
                         spoken_email or "-", customer_email or "-")
             customer_email = (spoken_email or customer_email or "").strip().lower()
+            call.customer_email = customer_email or None
+            db.commit()
         transcript_text = "\n".join(
             f"{'Aria' if m['role'] == 'assistant' else call.customer_name}: {m['content']}"
             for m in agent.history
@@ -185,6 +187,8 @@ async def call_socket(websocket: WebSocket):
 
                 # read the customer's email sent by the frontend
                 customer_email = (msg.get("customer_email") or "").strip()
+                call.customer_email = customer_email or None
+                db.commit()
 
                 # FIX: pass the form email to the agent, so it knows the email is already collected
                 agent = SalesAgent(customer_name=call.customer_name,
@@ -194,7 +198,7 @@ async def call_socket(websocket: WebSocket):
                 await websocket.send_json({
                     "type": "call_started",
                     "call_id": call.id,
-                    "started_at": call.started_at.isoformat(),
+                    "started_at": call.started_at.isoformat() + "Z",
                 })
 
                 opening = agent.opening_message()
@@ -205,7 +209,7 @@ async def call_socket(websocket: WebSocket):
                 db.commit()
                 await websocket.send_json({
                     "type": "transcript", **opening,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": _now_iso(),
                 })
 
             # ---------- conversation ----------

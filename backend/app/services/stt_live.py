@@ -26,6 +26,8 @@ _FILLERS = {"uh", "um", "umm", "uhh", "hmm", "hm", "mm", "mmm", "mhm", "ah", "aa
 
 
 def _is_noise(text: str) -> bool:
+    if re.search(r"\d", text):
+        return False
     words = re.findall(r"[a-zA-Z\u0900-\u097F']+", text.lower())
     return not words or all(w in _FILLERS for w in words)
 

@@ -247,7 +247,7 @@ def _reserve_send_key(key: str) -> bool:
     With CHECKPOINT_DB_URL set, the key is stored in PostgreSQL, so it survives
     restarts. Without it (local learning), we fall back to the RAM set.
     """
-    db_url = os.getenv("CHECKPOINT_DB_URL")
+    db_url = checkpoint_db_url()
     if not db_url:
         if key in _SENT_KEYS:
             return False
@@ -272,7 +272,7 @@ def _reserve_send_key(key: str) -> bool:
 
 def _release_send_key(key: str) -> None:
     """Give the key back after a FAILED send so a later retry is allowed."""
-    db_url = os.getenv("CHECKPOINT_DB_URL")
+    db_url = checkpoint_db_url()
     if not db_url:
         _SENT_KEYS.discard(key)
         return

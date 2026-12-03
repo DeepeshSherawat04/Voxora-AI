@@ -74,11 +74,12 @@ def init_db():
     Base.metadata.create_all(bind=engine)
 
     # create_all() does NOT add columns to a table that already exists,
-    # so we add the owner columns ourselves. IF NOT EXISTS makes this safe to run on every start.
+    # so we add the new columns ourselves. IF NOT EXISTS makes this safe to run on every start.
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE calls ADD COLUMN IF NOT EXISTS owner_id VARCHAR(64)"))
         conn.execute(text("ALTER TABLE calls ADD COLUMN IF NOT EXISTS owner_email VARCHAR(255)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_calls_owner_id ON calls (owner_id)"))
+        conn.execute(text("ALTER TABLE calls ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255)"))
 
 
 def get_db():

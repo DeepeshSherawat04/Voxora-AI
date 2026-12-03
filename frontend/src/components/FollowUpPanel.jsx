@@ -103,9 +103,9 @@ export default function FollowUpPanel({ refreshKey }) {
     setError(null);
     try {
       const d = await request(apiFetch, `/api/calls/${call.id}`);
-      // "Veer" is the agent's name inside the call, so the draft-writing agent must see it unchanged.
+      // "Aria" is the agent's name inside the call, so the draft-writing agent must see it unchanged.
       const transcript = (d.messages || [])
-        .map((m) => `${m.sender === "ai" ? "Veer" : d.customer_name || "Customer"}: ${m.text}`)
+        .map((m) => `${m.sender === "ai" ? "Aria" : d.customer_name || "Customer"}: ${m.text}`)
         .join("\n");
       const status = await request(apiFetch, "/api/agents/followup/start", {
         method: "POST",

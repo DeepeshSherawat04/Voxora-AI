@@ -93,7 +93,9 @@ summary_prompt = ChatPromptTemplate.from_messages([
      "'Converted' only if the customer clearly agreed to buy. "
      "'Demo Requested' if they agreed to a demo. "
      "'Follow-up Required' if they want to think or talk to their team. "
-     "'No Response' ONLY if the customer said nothing at all.\n\n{format_rules}"),
+     "'No Response' ONLY if the customer said nothing at all. "
+     "If the customer only suggested a time for a demo, say it was a PREFERRED time that still "
+     "needs confirmation. Never write that a demo was booked or scheduled. \n\n{format_rules}"),
     ("human", "TRANSCRIPT:\n{transcript}"),
 ])
 
@@ -106,7 +108,7 @@ summary_prompt = ChatPromptTemplate.from_messages([
 # Voice reply: friendly (0.5), short answer, minimal "thinking" for speed.
 # max_tokens 1000 (was 700): leaves room for reasoning tokens so the JSON is never cut off.
 reply_chain = reply_prompt | add_retries(
-    structured(get_llm(0.5, model=REPLY_MODEL, max_tokens=1000, reasoning_effort="low"), AriaTurn)
+    structured(get_llm(0.5, model=REPLY_MODEL, max_tokens=500, reasoning_effort="low"), AriaTurn)
 )
 
 # Summary: serious and repeatable (0.1); runs once at the end of the call.
@@ -141,4 +143,4 @@ if __name__ == "__main__":
         history=[],
         customer_text="price kya hai?",
     )
-    print(turn)
+    print(turn)a

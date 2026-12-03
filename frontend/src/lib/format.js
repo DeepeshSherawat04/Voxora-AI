@@ -27,8 +27,15 @@ const dateTime = new Intl.DateTimeFormat([], {
 const timeOnly = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
 const full = new Intl.DateTimeFormat([], { dateStyle: "medium", timeStyle: "short" });
 
+// The backend stores UTC but some endpoints send it WITHOUT a "Z" or offset
+// (e.g. "2026-12-03T08:10:00"). The browser would read that as LOCAL time and show the UTC
+// clock (08:10 instead of 13:40 IST). So: no timezone in the string -> treat it as UTC.
+const HAS_TZ = /(Z|[+-]\d{2}:?\d{2})$/i;
+
 const valid = (iso) => {
-  const d = new Date(iso);
+  if (iso == null || iso === "") return null;
+  const value = typeof iso === "string" && !HAS_TZ.test(iso.trim()) ? iso.trim() + "Z" : iso;
+  const d = new Date(value);
   return Number.isNaN(d.getTime()) ? null : d;
 };
 
@@ -41,7 +48,7 @@ export const fmtTime = (iso) => {
   return d ? timeOnly.format(d) : "";
 };
 export const fmtFull = (iso) => {
-  const d = iso ? valid(iso) : null;
+  const d = valid(iso);
   return d ? full.format(d) : "—";
 };
 

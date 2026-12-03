@@ -31,9 +31,9 @@ const BARGE_RING_MS = 700;      // audio kept from just BEFORE the interruption,
 // silence. The gate adapts to the room (noise floor) and to how loudly THIS customer speaks, so
 // quieter background chatter / TV / keyboard noise is ignored.
 const NOISE_GATE_ENABLED = true;
-const GATE_OPEN_MIN_RMS = 0.012;   // was 0.006 - never open below this
+const GATE_OPEN_MIN_RMS = 0.010;   // was 0.006 - never open below this
 const GATE_CLOSE_MIN_RMS = 0.004;
-const GATE_OPEN_MS = 250;          // was 60 - voice must persist this long to open (ignores taps/breaths)
+const GATE_OPEN_MS = 150;          // was 60 - voice must persist this long to open (ignores taps/breaths)
 const GATE_HANG_MS = 600;          // keep passing audio this long after voice drops (word endings)
 const GATE_PREROLL_MS = 300;       // audio from just before the gate opened (first syllable)
 const SPEAKER_LOCK = 0.3;          // background must be louder than 30% of the customer's own level
@@ -143,6 +143,7 @@ export function useCall(onCallEnded) {
   const holdUntilRef = useRef(0);           // mic ignored until this timestamp
   const consentRef = useRef(false);
   const turnT0Ref = useRef(0);              // for latency logging in the console
+  const endCallRef = useRef(null);          // latest endCall(), readable inside ws.onmessage
 
   // ---------- speech (Sarvam TTS; browser voice only if ALLOW_BROWSER_VOICE) ----------
   const stopAudio = useCallback(() => {
@@ -605,7 +606,9 @@ export function useCall(onCallEnded) {
             }
             setTranscript((t) => [...t, msg]);
             setTyping(false);
-            if (chunks.length) speakReply(chunks, urlPromises, id);   // not awaited: plays in background
+            const speaking = chunks.length ? speakReply(chunks, urlPromises, id) : Promise.resolve();
+            // server asks to hang up after this goodbye (end_call comes inside the **reply packet)
+            if (msg.end_call) speaking.finally(() => setTimeout(() => endCallRef.current?.(), 500));
           });
         }
       } else if (msg.type === "stt_empty") {
@@ -634,6 +637,8 @@ export function useCall(onCallEnded) {
     } catch {}
     finish(null);                          // end NOW; don't wait for the server
   }, [phase, finish]);
+
+  endCallRef.current = endCall;            // latest endCall, readable inside ws.onmessage
 
   const toggleMute = useCallback(() => {
     setMuted((m) => {

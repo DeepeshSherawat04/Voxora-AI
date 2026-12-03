@@ -4,11 +4,15 @@ Admin-only routes. Every route here needs a signed-in user whose email is
 in ADMIN_EMAILS (checked by require_admin). Admins can see ALL users' calls,
 the full chat, and approve/reject the follow-up email drafts.
 """
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.agents.followup_agent import get_followup_status, submit_decision
 from app.models.database import Call, Message, SessionLocal
 from app.routes.agents import ApprovalDecision, require_admin
+
+logger = logging.getLogger(__name__)
 
 # dependencies=[...] protects EVERY route in this file
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -57,7 +61,11 @@ def list_followups():
         calls = db.query(Call).order_by(Call.id.desc()).limit(50).all()
         rows = []
         for c in calls:
-            status = get_followup_status(str(c.id))
+            try:
+                status = get_followup_status(str(c.id))
+            except Exception:
+                logger.exception("follow-up status failed for call %s", c.id)
+                continue
             if status["status"] == "not_found":
                 continue
             msgs = db.query(Message).filter(Message.call_id == c.id).order_by(Message.id).all()

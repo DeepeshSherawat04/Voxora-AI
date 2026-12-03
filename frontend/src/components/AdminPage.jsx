@@ -62,6 +62,7 @@ export default function AdminPage({ onBack }) {
   const { apiFetch } = useAuth();
   const [access, setAccess] = useState("checking"); // checking | granted | denied
   const [rows, setRows] = useState([]);
+  const [loadError, setLoadError] = useState(null);
   const [selId, setSelId] = useState(null);
   const [reviewedId, setReviewedId] = useState(null); // call the admin confirmed reading
   const [rejectId, setRejectId] = useState(null);
@@ -79,16 +80,21 @@ export default function AdminPage({ onBack }) {
   const load = useCallback(async () => {
     try {
       setRows(await request(apiFetch, "/api/admin/followups"));
-    } catch {
-      /* keep old rows */
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e.message);
     }
   }, [apiFetch]);
 
   useEffect(() => {
     if (access !== "granted") return;
-    load();
-    const t = setInterval(load, POLL_MS);
-    return () => clearInterval(t);
+    let stop = false, timer;
+    const tick = async () => {
+      await load();
+      if (!stop) timer = setTimeout(tick, POLL_MS);   // next poll only after this one finished
+    };
+    tick();
+    return () => { stop = true; clearTimeout(timer); };
   }, [access, load]);
 
   const sorted = useMemo(
@@ -158,6 +164,12 @@ export default function AdminPage({ onBack }) {
         <TonePill tone={pendingCount ? "warning" : "neutral"}>{pendingCount} pending</TonePill>
       </div>
 
+      {loadError && (
+        <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+          Couldn't load follow-ups: {loadError}
+        </p>
+      )}
+
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-[300px_minmax(0,1fr)] lg:items-start">
         {/* ---------- queue ---------- */}
         <aside aria-label="Approval queue" className="card overflow-hidden lg:sticky lg:top-24">
@@ -224,8 +236,8 @@ export default function AdminPage({ onBack }) {
                       key={i}
                       animate={false}
                       isAi={isAi}
-                      // "Veer" is the agent's name inside the call
-                      name={isAi ? "Veer" : c.customer_name}
+                      // "Aria" is the agent's name inside the call
+                      name={isAi ? "Aria" : c.customer_name}
                       time={fmtFull(m.at)}
                       text={m.text}
                     />

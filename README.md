@@ -1,6 +1,6 @@
 # 🎙️ Voxora AI — Autonomous Voice Sales Agent
 
-**An AI voice bot that sells SaaS over a real-time phone-style conversation — with live transcription, call recording, AI summaries, and automatic sales-status classification.**
+**An AI voice bot that sells SaaS overe a real-time phone-style conversation — with live transcription, call recording, AI summaries, and automatic sales-status classification.**
 
 Built in 48 hours for the **Voxora AI Intern Assignment**
 
