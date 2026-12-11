@@ -30,10 +30,10 @@ class Settings(BaseSettings):
     SARVAM_LANGUAGE: str = "en-IN"
     SARVAM_STT_MODEL: str = "saaras:v4"
 
-    STT_KEYTERMS: str = "CloudDesk,Voxora,CRM,Aria"
+    STT_KEYTERMS: str = "CloudDesk,Voxora,CRM,Aria,haan,nahi,theek hai,okay,excel,demo"
     STT_SILENCE_MS: int = 800
-    STT_THRESHOLD: float = 0.5
-    STT_MIN_SPEECH_MS: int = 250
+    STT_THRESHOLD: float = 0.65
+    STT_MIN_SPEECH_MS: int = 400
 
 
 settings = Settings()
