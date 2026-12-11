@@ -21,15 +21,19 @@ from pydantic import BaseModel
 
 from app.services.stt import transcribe as stt_transcribe
 from app.services.stt_live import LiveSTT
+from app.services.transcript_clean import normalize_transcript
 from app.services.tts import synthesize as tts_synthesize
+from app.services.turn_buffer import TurnBuffer, hold_seconds
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
+
 
 def _now_iso() -> str:
     """Current UTC time with a 'Z', so the browser converts it to local time."""
     return datetime.utcnow().isoformat() + "Z"
 
-logger = logging.getLogger(__name__)
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -45,7 +49,7 @@ def _find_email(texts) -> str:
 
 # ---------- junk-transcript filter ----------
 # Speech models "hallucinate" stock phrases on silence/noise (e.g. YouTube outros). Drop those, and
-# lines with no real letters/digits. Real short answers ("ok", "yes", "thank you", "bye") are kept.
+# lines with no real letters/digits. Real short answers ("ok", "yes", "7", "thank you", "bye") are kept.
 _JUNK_RE = re.compile(
     r"thanks for watching|subscribe|subtitles? by|amara\.org|^[\W_]*$", re.IGNORECASE)
 
@@ -58,7 +62,11 @@ def _is_noise_text(text: str, last_final: dict) -> bool:
     from affecting each other.
     """
     t = (text or "").strip()
-    if len(re.sub(r"[^A-Za-z\u0900-\u097F0-9]", "", t)) < 2:
+    core = re.sub(r"[^A-Za-z\u0900-\u097F0-9]", "", t)
+    if not core or (len(core) < 2 and not core.isdigit()):      # a lone digit ("7") is a real answer
+        return True
+    # the agent's own name / brand alone is never a customer answer (recogniser bias or echo)
+    if re.fullmatch(r"\W*(aria|voxora|clouddesk)\W*", t, re.IGNORECASE):
         return True
     if _JUNK_RE.search(t):
         return True
@@ -85,25 +93,46 @@ def _is_echo_of(text: str, last_ai: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() > 0.7
 
 
+def _save_message(db, call_id: int, sender: str, text: str) -> None:
+    """Persist one chat line. A database hiccup must never break the live call."""
+    try:
+        db.add(Message(call_id=call_id, sender=sender, text=text))
+        db.commit()
+    except Exception:
+        logger.exception("Could not save %s message", sender)
+        db.rollback()
+
+
 async def _handle_user_text(websocket: WebSocket, call: Call, agent: SalesAgent, db, text: str) -> None:
-    """Customer said something (typed or transcribed): persist, reply, persist."""
-    text = (text or "").strip()
+    """Customer said something (typed or transcribed): show it, reply FIRST, save in parallel."""
+    text = normalize_transcript((text or "").strip())
     if not text:
         return
-    db.add(Message(call_id=call.id, sender="customer", text=text))
-    db.commit()
+    call_id = call.id
+    t0 = time.monotonic()
+
     await websocket.send_json({
         "type": "transcript", "sender": "customer", "text": text,
         "timestamp": _now_iso(),
     })
+    # the model starts thinking now; the database write below runs while it thinks
+    llm_task = asyncio.create_task(asyncio.to_thread(agent.generate_reply, text))
+    _save_message(db, call_id, "customer", text)
+    try:
+        reply = await llm_task
+    except Exception:
+        logger.exception("Agent reply failed")
+        await websocket.send_json({
+            "type": "error", "message": "Sorry, something went wrong. Please say that again."})
+        return
 
-    reply = await asyncio.to_thread(agent.generate_reply, text)
-    db.add(Message(call_id=call.id, sender="ai", text=reply["text"]))
-    db.commit()
     await websocket.send_json({
         "type": "transcript", **reply,
         "timestamp": _now_iso(),
     })
+    logger.info("turn timing | agent reply ready %.2fs after the turn was dispatched",
+                time.monotonic() - t0)
+    _save_message(db, call_id, "ai", reply["text"])
 
 
 async def _finalize(
@@ -182,6 +211,7 @@ async def call_socket(websocket: WebSocket):
     db = SessionLocal()
     call, agent, finalized = None, None, False
     live_stt = None                        # live (streaming) STT session
+    turn_buf = None                        # merges speech segments into ONE customer turn
     turn_lock = asyncio.Lock()             # one customer turn at a time
     customer_email = ""                    # kept in memory for this call
     last_final = {"text": "", "t": 0.0}    # per-call state for the duplicate-transcript filter
@@ -228,12 +258,12 @@ async def call_socket(websocket: WebSocket):
                     "started_at": call.started_at.isoformat() + "Z",
                 })
 
+                # The greeting is Hinglish and asks "Hindi or English?", so the notice is Hinglish too.
                 opening = agent.opening_message()
                 if call.recording_consent == "given":
-                    opening["text"] = ("This call is being recorded, with your consent, "
-                                       "for quality and training. " + opening["text"])
-                db.add(Message(call_id=call.id, sender="ai", text=opening["text"]))
-                db.commit()
+                    opening["text"] = ("Yeh call quality aur training ke liye, aapki consent ke saath "
+                                       "record ho rahi hai. " + opening["text"])
+                _save_message(db, call.id, "ai", opening["text"])
                 await websocket.send_json({
                     "type": "transcript", **opening,
                     "timestamp": _now_iso(),
@@ -285,9 +315,14 @@ async def call_socket(websocket: WebSocket):
                     continue
                 if live_stt:
                     await live_stt.close()
+                if turn_buf:
+                    turn_buf.close()
 
                 async def _on_partial(text: str) -> None:
-                    await websocket.send_json({"type": "stt_partial", "text": text})
+                    if turn_buf:
+                        turn_buf.still_speaking()          # the customer is talking again
+                    shown = f"{turn_buf.pending} {text}".strip() if turn_buf else text
+                    await websocket.send_json({"type": "stt_partial", "text": shown})
 
                 async def _on_final(text: str) -> None:
                     # Junk guard: hallucinated stock phrases, punctuation-only lines and
@@ -307,8 +342,10 @@ async def call_socket(websocket: WebSocket):
                         await websocket.send_json({"type": "stt_empty"})
                         return
 
-                    async with turn_lock:
-                        await _handle_user_text(websocket, call, agent, db, text)
+                    # Do not answer yet: the turn buffer waits for the customer to really finish
+                    # (longer if the sentence sounds unfinished) and merges segments into one turn.
+                    if turn_buf:
+                        turn_buf.add(text)
 
                 async def _on_empty() -> None:
                     await websocket.send_json({"type": "stt_empty"})
@@ -320,6 +357,16 @@ async def call_socket(websocket: WebSocket):
                     # the Sarvam realtime session is live: the browser can show "Listening…"
                     await websocket.send_json({"type": "stt_ready"})
 
+                async def _dispatch(text: str) -> None:
+                    async with turn_lock:
+                        await _handle_user_text(websocket, call, agent, db, text)
+
+                def _hold(text: str) -> float:
+                    last_ai = next((m["content"] for m in reversed(agent.history)
+                                    if m["role"] == "assistant"), "")
+                    return hold_seconds(text, last_ai)
+
+                turn_buf = TurnBuffer(_dispatch, _hold)
                 live_stt = LiveSTT(_on_partial, _on_final, _on_empty, _on_error,
                                    on_ready=_on_ready)
                 await live_stt.start()
@@ -333,6 +380,9 @@ async def call_socket(websocket: WebSocket):
                 if live_stt:
                     await live_stt.close()
                     live_stt = None
+                if turn_buf:
+                    turn_buf.close()
+                    turn_buf = None
                 if call and agent and not finalized:
                     await _finalize(call, agent, db, websocket, customer_email)
                     finalized = True
@@ -342,6 +392,9 @@ async def call_socket(websocket: WebSocket):
         pass
     finally:
         # tab closed / network dropped -> still finalize in the DB
+        if turn_buf:
+            turn_buf.close()
+            turn_buf = None
         if live_stt:
             try:
                 await live_stt.close()
@@ -359,8 +412,10 @@ async def call_socket(websocket: WebSocket):
         except Exception:
             pass
 
+
 class TTSRequest(BaseModel):
     text: str
+    lang: str | None = None            # "hi" (Hinglish) or "en"; sent by the browser
 
 
 @router.post("/api/tts")
@@ -371,11 +426,12 @@ async def text_to_speech(body: TTSRequest, user: dict = Depends(current_user)):
     if len(text) > 2500:
         raise HTTPException(status_code=400, detail="text too long (max 2500 characters)")
     try:
-        wav = await asyncio.to_thread(tts_synthesize, text)
+        wav = await asyncio.to_thread(tts_synthesize, text, body.lang)
     except Exception:
         logger.exception("Sarvam TTS failed")
         raise HTTPException(status_code=502, detail="TTS synthesis failed")
     return Response(content=wav, media_type="audio/wav")
+
 
 @router.post("/api/calls/{call_id}/recording")
 async def upload_recording(

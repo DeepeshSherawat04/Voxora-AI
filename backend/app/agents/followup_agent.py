@@ -774,6 +774,36 @@ def _thread_id(call_id: str) -> str:
     return f"followup-{call_id}"
 
 
+def start_followup(call_id: str, customer_name: str, transcript: str,
+                   customer_email: str = "") -> dict:
+    """
+    Start the follow-up agent for one call.
+
+    Runs the graph synchronously until it pauses at human_approval (interrupt),
+    finishes (skip/send), or exits safely (give_up / blocked_security).
+    Returns the same status dict as get_followup_status().
+    """
+    graph = get_followup_graph()
+    config = {"configurable": {"thread_id": _thread_id(call_id)}}
+
+    # Already started? Do not run the graph again (a re-run could rewrite
+    # the email or trigger a second send attempt).
+    if graph.get_state(config).values:
+        return get_followup_status(call_id)
+
+    graph.invoke(
+        {
+            "call_id": call_id,
+            "customer_name": customer_name,
+            "customer_email": customer_email,
+            "transcript": transcript,
+            "events": [f"follow-up started for {customer_name}"],
+        },
+        config,
+    )
+    return get_followup_status(call_id)
+
+
 def get_followup_status(call_id: str) -> dict:
     graph = get_followup_graph()
     config = {"configurable": {"thread_id": _thread_id(call_id)}}

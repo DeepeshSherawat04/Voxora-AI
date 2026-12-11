@@ -12,32 +12,34 @@ const hasVoice = !!(
 );
 
 const FRAME_SAMPLES = 1600;     // 100 ms of 16 kHz audio per websocket frame
-const RESUME_HOLD_MS = 700;     // was 400 - ignore the mic after the agent stops talking, so speaker echo can die out
+const RESUME_HOLD_MS = 500;     // ignore the mic this long after the agent stops, so speaker echo can die out
 
 // ---------- Sarvam TTS reliability ----------
-const TTS_TIMEOUT_MS = 25000;       // was 10000 - Sarvam can be slow on a cold backend; don't give up early
-const TTS_RETRIES = 1;              // was 2 - one retry is enough; a cold start takes ~30 s, not 3 tries
+const TTS_TIMEOUT_MS = 25000;       // Sarvam can be slow on a cold backend; don't give up early
+const TTS_RETRIES = 1;              // one retry is enough; a cold start takes ~30 s, not 3 tries
 const ALLOW_BROWSER_VOICE = false;  // false = never switch to the Chrome voice (reply shows as text only)
 
 // ---------- barge-in (customer interrupts the agent) ----------
-const BARGE_IN_ENABLED = true;  // set false if the agent keeps cutting itself off (speaker echo)
-const BARGE_MS = 350;           // customer must keep talking this long to count as an interruption
-const BARGE_MIN_RMS = 0.02;     // was 0.015 - higher so background noise can't interrupt the agent
+// If the agent keeps cutting itself off (speaker echo), use headphones or set BARGE_IN_ENABLED = false:
+// then the agent always finishes its sentence (best for emails and prices).
+const BARGE_IN_ENABLED = true;
+const BARGE_MS = 700;           // customer must keep talking this long to count as an interruption
+const BARGE_MIN_RMS = 0.03;     // higher so echo / background noise can't interrupt the agent
 const BARGE_WARMUP_MS = 400;    // learn the agent's echo level for this long before listening
 const BARGE_RING_MS = 700;      // audio kept from just BEFORE the interruption, so no words are lost
 
 // ---------- background-noise handling ----------
 // Only audio that sounds like the customer's voice is sent to STT; everything else is replaced by
-// silence. The gate adapts to the room (noise floor) and to how loudly THIS customer speaks, so
-// quieter background chatter / TV / keyboard noise is ignored.
-// If very quiet speech gets missed, lower GATE_OPEN_MIN_RMS to 0.012.
+// silence. The gate adapts to the room (noise floor) and to how loudly THIS customer speaks.
+// If background noise reaches the agent, raise GATE_OPEN_MIN_RMS to 0.009.
+// If very quiet speech is missed, lower GATE_OPEN_MIN_RMS to 0.004.
 const NOISE_GATE_ENABLED = true;
-const GATE_OPEN_MIN_RMS = 0.014;   // was 0.010 - never open below this
-const GATE_CLOSE_MIN_RMS = 0.004;
-const GATE_OPEN_MS = 220;          // was 150 - voice must persist this long to open (ignores taps/breaths/coughs)
-const GATE_HANG_MS = 600;          // keep passing audio this long after voice drops (word endings)
-const GATE_PREROLL_MS = 300;       // audio from just before the gate opened (first syllable)
-const SPEAKER_LOCK = 0.4;          // was 0.3 - background must be louder than 40% of the customer's own level
+const GATE_OPEN_MIN_RMS = 0.006;   // hears quiet / distant speech
+const GATE_CLOSE_MIN_RMS = 0.003;
+const GATE_OPEN_MS = 90;           // a single short word ("7", "ok") opens the gate; ignores tiny clicks
+const GATE_HANG_MS = 1200;         // keep passing audio this long after voice drops (word endings, pauses)
+const GATE_PREROLL_MS = 500;       // audio from just before the gate opened (first syllable)
+const SPEAKER_LOCK = 0.12;         // a quiet "ok" after a loud sentence must still open the gate
 
 const WORKLET_SRC = `
 class Cap extends AudioWorkletProcessor {
@@ -144,6 +146,7 @@ export function useCall(onCallEnded) {
   const holdUntilRef = useRef(0);           // mic ignored until this timestamp
   const consentRef = useRef(false);
   const turnT0Ref = useRef(0);              // for latency logging in the console
+  const lastSpeechRef = useRef(0);          // when the last live words of the customer arrived
   const endCallRef = useRef(null);          // latest endCall(), readable inside ws.onmessage
 
   // ---------- speech (Sarvam TTS; browser voice only if ALLOW_BROWSER_VOICE) ----------
@@ -183,8 +186,9 @@ export function useCall(onCallEnded) {
   }, [browserSpeak]);
 
   // Download one TTS clip (does NOT play it). Retries Sarvam before giving up.
+  // `lang` ("hi" or "en") tells the backend which voice language to use.
   // Returns a blob URL, or null on failure.
-  const fetchTtsUrl = useCallback(async (text) => {
+  const fetchTtsUrl = useCallback(async (text, lang) => {
     for (let attempt = 0; attempt <= TTS_RETRIES; attempt++) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), TTS_TIMEOUT_MS);
@@ -192,7 +196,7 @@ export function useCall(onCallEnded) {
         const res = await apiFetch("/api/tts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({ text, lang }),
           signal: ctrl.signal,
         });
         if (res.ok === false) throw new Error(`TTS failed (${res.status})`);
@@ -531,6 +535,7 @@ export function useCall(onCallEnded) {
     finishedRef.current = false;          // reset the finish guard for the new call
     awaitingRef.current = 0;
     holdUntilRef.current = 0;
+    lastSpeechRef.current = 0;
     turnT0Ref.current = performance.now();   // greeting latency is measured from the Start click
     consentRef.current = !!recConsent;    // read by startMic for the consent recording
     aiQueueRef.current = Promise.resolve();
@@ -563,16 +568,19 @@ export function useCall(onCallEnded) {
       } else if (msg.type === "stt_ready") {
         setSttReady(true);                 // Sarvam realtime session is live — the mic is connected
       } else if (msg.type === "stt_partial") {
-        // live words while the customer is still speaking
+        // live words while the customer is still speaking (the server sends the merged text so far)
+        lastSpeechRef.current = performance.now();
         if (!speakingRef.current) {
           setPartial((p) => ({ text: msg.text, ts: p?.ts || new Date().toISOString() }));
         }
       } else if (msg.type === "transcript") {
         if (msg.sender !== "ai") {
-          // final customer sentence: replaces the live bubble, agent is now thinking
+          // final customer turn: replaces the live bubble, agent is now thinking
           setPartial(null);
           if (speakingRef.current) { stopAudio(); doneSpeaking(); holdUntilRef.current = 0; }
-          turnT0Ref.current = performance.now();            // latency clock: customer finished
+          // latency clock starts when the customer's last words were heard (typed text: right now)
+          turnT0Ref.current = lastSpeechRef.current || performance.now();
+          lastSpeechRef.current = 0;
           setTranscript((t) => [...t, msg]);
           awaitingRef.current += 1;
           setTyping(true);
@@ -593,14 +601,15 @@ export function useCall(onCallEnded) {
             stopAudio();                                  // cut any previous reply
             const id = speakIdRef.current;
             const chunks = speakerRef.current ? splitReply(msg.text) : [];
-            const urlPromises = chunks.map((c) => fetchTtsUrl(c));   // all clips download in parallel
+            // all clips download in parallel; msg.lang ("hi" / "en") picks the voice language
+            const urlPromises = chunks.map((c) => fetchTtsUrl(c, msg.lang));
             if (urlPromises.length) await urlPromises[0];            // only the FIRST must be ready
             if (!activeRef.current) {                     // call ended while we waited
               urlPromises.forEach((p) => p.then((u) => u && URL.revokeObjectURL(u)));
               return;
             }
-            console.info(`[latency] first audio ready ${Math.round(performance.now() - turnT0Ref.current)} ms after ` +
-                         `${turnT0Ref.current ? "the trigger (Start click / you finishing)" : "start"}`);
+            console.info(`[latency] first audio ready ${Math.round(performance.now() - turnT0Ref.current)} ms ` +
+                         "after your last words (or the Start click)");
             if (awaitingRef.current > 0) {                // customer spoke again while TTS loaded
               urlPromises.forEach((p) => p.then((u) => u && URL.revokeObjectURL(u)));
               setTranscript((t) => [...t, msg]);

@@ -26,10 +26,10 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 # Defaults used when the setting is not defined in app.config / env.
-DEFAULT_THRESHOLD = 0.65
-DEFAULT_MIN_SPEECH_MS = 400
-DEFAULT_SILENCE_MS = 900
-DEFAULT_KEYTERMS = "CloudDesk,Voxora,Aria,CRM,WhatsApp,pipeline,demo,Excel"
+DEFAULT_THRESHOLD = 0.5
+DEFAULT_MIN_SPEECH_MS = 120
+DEFAULT_SILENCE_MS = 800
+DEFAULT_KEYTERMS = "CloudDesk,Voxora,CRM,WhatsApp,pipeline,demo,Excel,okay,haan,theek hai"
 
 # Sounds a noisy room produces; never worth a reply from the agent.
 # NOTE: real short answers ("ok", "okay", "yes", "haan", "theek hai", "achha") are deliberately

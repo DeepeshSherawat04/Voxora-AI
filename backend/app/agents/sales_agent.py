@@ -1,30 +1,26 @@
 """
-sales_agent.py - Aria, the live voice sales agent (powered by LangChain).
+sales_agent.py - Aria, the live voice sales agent (backend/app/agents/sales_agent.py).
 
-CHANGES IN THIS VERSION (all from the Dec 3 chat tests)
-    1. REMOVED the context-blind "duplicate reply" swap. When the model repeated a line, the old code
-       replaced it with a canned line ("What's the biggest headache...", "Would a quick free demo...",
-       "Anything else about CloudDesk?") that ignored what the customer just said. That caused the
-       off-topic replies after "ok", "no", "do you know my email". Now the model is asked ONCE more
-       for a different reply, and the canned swap is gone.
-    2. GOODBYE: "bye", "goodbye", "see you"... get a real goodbye and the packet carries
-       end_call=True so the browser hangs up after the line is spoken.
-    3. EMAIL READ-BACK: "do you know my email / tell me my email" is answered in code with the real
-       address (the model never sees raw emails, so it can't leak or misuse them).
-    4. EMAIL CONFIRMATION: when the customer asks for details by email, Aria asks WHICH address
-       ("d@gmail.com or a different one?"). A spoken/typed new address replaces the form one and is
-       read back.
-    5. NO FAKE BOOKINGS: Aria may not say a demo is "booked/scheduled/confirmed"; such a reply is
-       rewritten to "noted as your preferred time, our team will confirm by email".
-    6. WRAP-UP STAGE: once the email is confirmed and the customer wants a demo/price, Aria stops
-       asking discovery questions.
+What this version does
+  * Starts the call by asking the customer: Hindi or English?  (stage "lang_choice")
+  * Tracks the language every turn (self.lang) and keeps Hinglish replies in Hinglish.
+  * Active listening: finds the customer's REAL problem (pain-probe) before pitching, says it back
+    in their words, then gives ONE realistic example built only from the product brief.
+  * Situations handled in code: do-not-call, "are you a robot?", wants a human, busy / call back,
+    not interested (probe once, then close), angry, mistrust, confused, bored.
+  * Closing flow in code (the model is not trusted with it):
+        "anything else?" -> confirm details -> "yes / theek hai" -> goodbye (end_call=True)
+  * Fuzzy repeat detection, no fake bookings, no email promises without an address.
 """
+import difflib
 import logging
 import re
 from typing import List
 
 import groq
 
+from app.agents.situations import (HI_FORCE, SITUATION_NOTES, detect_situation, language_note,
+                                   localize, looks_english, next_language, pick_language, say)
 from app.langchain_core.chains import run_reply, run_summary
 from app.models.schemas import CallSummary
 
@@ -32,29 +28,112 @@ MAX_TURNS = 14  # safety valve: agent steers to a close after this
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
-# Facts we pull out of what the customer says (cheap regex, no LLM call)
+# ------------------------------------------------------------------------------------
+# Facts pulled out of what the customer says (cheap regex, no LLM call)
+# ------------------------------------------------------------------------------------
 TOOL_RE = re.compile(
     r"\b(excel|spreadsheets?|google sheets?|sheets?|zoho|hubspot|salesforce|pipedrive|"
     r"notebook|diary|register|paper)\b", re.IGNORECASE)
 TEAM_RE = re.compile(
-    r"\b(\d{1,3})\s*(?:people|persons|members|reps|salespeople|sales people|employees|users)\b",
+    r"\b(\d{1,3})\s*(?:people|persons|members|reps|salespeople|sales people|employees|users|log)\b",
     re.IGNORECASE)
+# "me and 6 people, so totally 7" / "including me there are total 7": the TOTAL wins over 6
+TOTAL_RE = re.compile(
+    r"\b(?:total(?:ly)?|in all|overall|kul|including (?:me|myself))\D{0,15}?(\d{1,3})\b", re.IGNORECASE)
 PRICE_RE = re.compile(r"\b(price|pricing|cost|costs|kitna|rate|charges?)\b", re.IGNORECASE)
 DEMO_RE = re.compile(r"\bdemo\b", re.IGNORECASE)
 NO_INTEREST_RE = re.compile(r"\b(not interested|no thanks|no thank you|don'?t call|nahi chahiye)\b",
                             re.IGNORECASE)
 EMAIL_WORD_RE = re.compile(r"\b(e-?mail|mail)\b", re.IGNORECASE)
-YES_RE = re.compile(
-    r"^\s*(yes|yeah|yep|yup|sure|ok|okay|haan|ha|i am|i do|of course|correct|right|same|this one|"
-    r"that'?s (fine|right|correct)|theek hai|sahi)\b", re.IGNORECASE)
-NO_RE = re.compile(r"^\s*(no|nope|nahi|wrong|different|another|other)\b", re.IGNORECASE)
 
-# --- new intent detectors -----------------------------------------------------
+# Real problems customers describe. Used for active listening + the example we give.
+PAIN_RES = {
+    "missed_followup": re.compile(
+        r"\b(forget|forgot|forgets|miss(?:ed|es)?|follow[- ]?ups?|bhool\w*|bhul\w*|yaad nahi|"
+        r"late reply|reply nahi)\b", re.IGNORECASE),
+    "duplicate": re.compile(
+        r"\b(same (?:lead|customer|client)|duplicate|dono (?:ne )?call|both (?:call|called)|overlap|"
+        r"ek hi (?:lead|customer))\b", re.IGNORECASE),
+    "lost_data": re.compile(
+        r"(?:sheet|data).{0,20}(?:lost|gum|gone|kho)|(?:lost|lose|gum).{0,15}(?:leads?|data)|"
+        r"left the company|resign|\bquit\b|chhod (?:gaya|diya)", re.IGNORECASE),
+    "no_visibility": re.compile(
+        r"\b(no idea who|can'?t see|visibility|track nahi (?:hota|ho)|who (?:called|is handling)|"
+        r"kisne (?:call|baat)|kaun (?:handle|dekh))\b", re.IGNORECASE),
+    "whatsapp": re.compile(r"\bwhats ?app\b", re.IGNORECASE),
+}
+PAIN_LABELS = {
+    "missed_followup": "follow-ups get missed",
+    "duplicate": "two people call the same lead",
+    "lost_data": "lead data is lost when someone leaves or a sheet breaks",
+    "no_visibility": "the manager can't see who is handling what",
+    "whatsapp": "leads come in on WhatsApp",
+}
+# Typical situations built ONLY from the product brief. Told as "for example", never as a claim
+# about a real customer.
+USE_CASES = {
+    "missed_followup": ("A customer enquires on Monday, the rep gets busy, and by Thursday the customer "
+                        "has gone elsewhere. CloudDesk's automatic follow-up reminder appears on the day "
+                        "it is due."),
+    "duplicate": ("Two reps call the same lead on the same day and the customer gets irritated. With "
+                  "one shared pipeline, everyone can see who owns the lead."),
+    "lost_data": ("A salesperson leaves and his Excel sheet goes with him. In a shared pipeline the "
+                  "leads and notes stay with the company."),
+    "no_visibility": ("The manager asks in the evening who called whom and hears five different answers. "
+                      "One shared pipeline shows every lead's status in one place."),
+    "whatsapp": ("Leads message on WhatsApp, and the details never reach the sheet. CloudDesk's WhatsApp "
+                 "integration connects that conversation to the same pipeline."),
+}
+
+# ------------------------------------------------------------------------------------
+# yes / no / done / acknowledgement detectors (Hinglish + Devanagari aware)
+# ------------------------------------------------------------------------------------
+_R = r"(?![\w\u0900-\u097F])"
+_LEAD = r"^[\s.,!?'\"-]*(?:(?:bhai|yaar|sir|madam|boss)[\s,]+)?"
+_PUNCT = r"[\s.,!?'\"-]*"
+
+YES_RE = re.compile(
+    _LEAD + r"(?:yes|yeah|yep|yup|sure|ok|okay|haan|haa|ha|han ji|hanji|ji haan|ji|bilkul|i am|i do|"
+    r"of course|correct|perfect|absolutely|that'?s (?:fine|right|correct)|theek hai|thik hai|theek|thik|"
+    r"sahi hai|sahi|हाँ|हां|जी|बिल्कुल|ठीक है|ठीक|सही)" + _R, re.IGNORECASE)
+NO_RE = re.compile(
+    _LEAD + r"(?:no|nope|nah|naa|nahi|nhi|nahin|nai|na|ji nahi|ji nhi|galat|wrong|different|another|other|"
+    r"नहीं|नही|गलत)" + _R, re.IGNORECASE)
+DONE_RE = re.compile(
+    _LEAD + r"(?:no|nope|nah|nahi|nhi|nahin|nothing(?: else)?|that'?s (?:all|it)|all good|i'?m (?:good|fine|done)|"
+    r"i am (?:good|fine|done)|no (?:more )?questions?|no more|bas itna|bas|that will be all|कुछ नहीं|बस)" + _R,
+    re.IGNORECASE)
+# a bare acknowledgement (whole message): "ok", "okay", "theek hai", "achha", "thanks" ...
+ACK_RE = re.compile(
+    _PUNCT + r"(?:ok(?: ok)?|okay(?: okay)?|okk|k|alright|all right|fine|cool|great|good|nice|got it|i see|"
+    r"hmm+|theek hai|thik hai|achha|acha|accha|haan ji|ji haan|ji|right|understood|thanks|thank you|"
+    r"shukriya|dhanyavad|ठीक है|अच्छा|हम्म|जी)(?:\s+(?:bhai|yaar|sir))?" + _PUNCT, re.IGNORECASE)
+# a bare "yes" answering "anything else?" means: I DO have a question
+YES_ONLY_RE = re.compile(r"\s*(yes|yeah|yep|haan|ha|ji|haan ji|i do|sure)\W*", re.IGNORECASE)
+# the customer is asking for more, not declining
+MORE_RE = re.compile(
+    r"\b(one more|another|also|a question|have a question|can you|could you|what about|how about|"
+    r"tell me|i want to know|kya|kitna|how much|how does|what is|sawal|sawaal|puchna|poochna|"
+    r"ek aur|batao|bataiye)\b", re.IGNORECASE)
+# the agent's reply just promised / noted a next step
+NOTED_RE = re.compile(
+    r"\b(noted|our team will|i'?ll (send|email)|we'?ll (send|email)|will (be )?(emailed|sent)|"
+    r"send (you )?the (demo|details)|bhej (dungi|denge|dunga)|email (kar|par)|"
+    r"team .{0,25}(confirm|call) karegi)\b", re.IGNORECASE)
+# customer says "go ahead / continue" while we were waiting for a call-back time
+CONTINUE_RE = re.compile(
+    r"go ahead|continue|now is fine|i have time|abhi (baat|bol)|\bbolo\b|\bboliye\b|\bchalo\b",
+    re.IGNORECASE)
+# "my name is Rahul" (used when the customer corrects the name at the confirm step)
+NAME_RE = re.compile(r"(?:my name is|name is|mera naam|naam)\s+([A-Za-z\u0900-\u097F]{2,20})",
+                     re.IGNORECASE)
+
+# ------------------------------------------------------------------------------------
+# other intent detectors
+# ------------------------------------------------------------------------------------
 BYE_RE = re.compile(
     r"\b(bye|bye-?bye|goodbye|good bye|see you|take care|talk to you later|talk later|alvida|"
     r"phir milte|end the call|hang up)\b", re.IGNORECASE)
-DONE_RE = re.compile(
-    r"^\s*(no|nope|nahi|nothing|that'?s (all|it)|all good|i'?m good|i am good)\b", re.IGNORECASE)
 # "do you know my email", "tell me my email", "what email do you have"
 EMAIL_ASK_RE = re.compile(
     r"\b(do you (know|have)|what'?s|what is|tell me|show me|read|say|confirm|display|which|kya)\b"
@@ -66,9 +145,9 @@ SEND_RE = re.compile(
 # the model claiming something is booked (we have NO booking tool)
 BOOKED_RE = re.compile(
     r"\b(i'?ve|i have|you'?re|you are|we'?ve|we have)\s+(now\s+)?(booked|scheduled|confirmed)\b"
-    r"|\bbooked you\b|\bdemo is (booked|confirmed|scheduled)\b", re.IGNORECASE)
-
-# Replies that promise an email
+    r"|\bbooked you\b|\bdemo is (booked|confirmed|scheduled)\b"
+    r"|(book|schedule|confirm) kar (diya|di)", re.IGNORECASE)
+# replies that promise an email
 PROMISE_RE = re.compile(
     r"\b(e-?mail|mail)\b.*\b(you|details|pricing|overview)\b"
     r"|\b(send|share)\b.*\b(details|pricing|overview)\b",
@@ -153,6 +232,49 @@ Rules:
     and ask a NEW question. If there is nothing new to ask, answer what they just said or wrap up.
 20. If the customer says they need nothing else, or only wants the details, do NOT ask discovery
     questions. Confirm the next step in one sentence and close politely.
+21. THE CUSTOMER'S WORDS COME FROM SPEECH RECOGNITION AND MAY HAVE MISTAKES. Interpret them by
+    context and by what you just asked: "ok", "o k", "okay", "okey" all mean OK; "seventy seven" or
+    "seven seven" after a team-size question means 77; "han", "haan", "ji" mean yes. A one-word
+    reply is a real answer to your last question, so acknowledge it and move the conversation
+    forward. Never ask the customer to repeat a short answer that makes sense in context.
+22. NEVER REPEAT OR REPHRASE YOURSELF. Every reply must add something NEW: a new fact, a new
+    answer, or a new question. If your last line was a confirmation, do not confirm again.
+23. ACKNOWLEDGEMENTS ("ok", "okay", "theek hai", "achha", "hmm") mean "I heard you". Do not
+    restate your last line. Move ahead one step: share one new useful point, or ask one new question.
+24. ANSWER FIRST. If the customer asks something, answer that exact question in one short sentence
+    before anything else. Real answers only: if the brief does not cover it, say "I'll have our team
+    confirm that for you" instead of guessing.
+25. SOUND HUMAN AND SPECIFIC: tie your reply to what THEY said (their tool, team size, worry).
+    No filler like "Great question!" or "Absolutely!" at the start of every line.
+26. DO NOT SAY GOODBYE and do not read back their details yourself. The system runs the closing:
+    it asks if they need anything else, confirms their details, then says goodbye.
+27. HINGLISH: if the customer mixes Hindi and English, reply in the same mix, short and natural.
+28. LISTEN BEFORE YOU SELL. Ask one question, hear the answer, then connect ONE benefit to what they
+    said. Never stack two questions or two pitches in one reply.
+29. MOOD COMES FIRST. Upset: apologise briefly, no pitch, offer to end or call back. Rushed: one
+    sentence, offer a call-back or an email. Quiet or bored (one-word replies): one easy either/or
+    question or one short benefit, never a lecture. Curious: answer fully and warmly.
+30. NEVER PUSH. Offer the demo at most twice. After a clear "no", stop selling, thank them, and
+    close, or offer an email summary they can ignore.
+31. BE HONEST. If asked whether you are a human or a robot, say you are Aria, an AI assistant from
+    Voxora AI. Never claim to be human. Never invent features, prices, customers, discounts or deadlines.
+32. FIT CHECK. If what they need is not something CloudDesk does, say so plainly and close politely.
+    Do not force the product.
+33. Follow the LANGUAGE line at the end of this prompt. Do not mix scripts: Hinglish means Roman letters.
+34. Do not start two replies in a row with the same word ("Sure", "Great", "Got it").
+35. ACTIVE LISTENING. Before any pitch, find the real problem. Reflect it back in ONE short clause
+    using the customer's own words ("so follow-ups slip when the team is busy"), then ask ONE open
+    question: "what happens when...", "how do you handle...", "kaise...". Never stack questions.
+36. EXAMPLES, NOT CLAIMS. Use the EXAMPLE line only as "for example" or "jaise ki". Never say a named
+    customer or a number you were not given. No made-up statistics, savings or results.
+37. SOUND LIKE A SKILLED TELECALLER, NOT A SCRIPT: short, warm, plain words. Start with a small natural
+    reaction that fits their answer ("Achha", "Haan ji", "Oh I see", "Samajh gayi") but vary it every
+    time. Never use phrases like "I understand your concern", "I'd be happy to assist", "valuable
+    insights" or "leverage". Use their name at most once every four replies.
+38. SPOKEN LENGTH: at most 25 words and two short sentences. Every sentence must be complete. Say
+    numbers and names in full so nothing is lost on the phone. This rule overrides rule 2.
+39. DON'T SELL TO A MOOD. A polite but bored customer gets a reply that makes THEIR life easier (one
+    relevant example, or an email to read later). A talkative customer gets a longer, warmer answer.
 """
 
 
@@ -170,6 +292,18 @@ class SalesAgent:
         self._fallback_count = 0        # rotates fallback lines so they never repeat
         self.email_confirmed = False    # customer confirmed or typed the address themselves
         self.awaiting_email = None      # None | "confirm" | "new"
+        # None | "lang_choice" | "anything_else" | "confirm" | "change" | "callback" | "closing"
+        self.stage = None
+        self.promised = False           # we already told them what happens next (demo / email)
+        self._reask = False             # after answering a side question, ask "anything else?" again
+        self.lang = "en"                # "en" or "hi" (Hinglish)
+        self.lang_locked = False        # the customer chose a language at the start
+        self._lang_retried = False      # we already asked "Hindi or English?" a second time
+        self.situation = None
+        self.decline_count = 0
+        self.short_streak = 0
+        self.used_cases = set()         # use-case examples already told, never repeat one
+        self._case_key = None
 
     # ---------- memory + stage ----------
 
@@ -181,7 +315,7 @@ class SalesAgent:
         m = TOOL_RE.search(text)
         if m:
             self.facts["current_tool"] = m.group(1).lower()
-        m = TEAM_RE.search(text)
+        m = TOTAL_RE.search(text) or TEAM_RE.search(text)
         if m:
             self.facts["team_size"] = m.group(1)
         if PRICE_RE.search(text):
@@ -190,7 +324,8 @@ class SalesAgent:
             self.facts["wants_demo"] = True
 
         last_ai = self._last_ai().lower()
-        if "team_size" not in self.facts and "how many" in last_ai and "team" in last_ai:
+        asked_team = ("how many" in last_ai or "kitne" in last_ai) and "team" in last_ai
+        if "team_size" not in self.facts and asked_team:
             m = re.fullmatch(r"\D*(\d{1,3})\D*", text.strip())
             if m:
                 self.facts["team_size"] = m.group(1)
@@ -198,13 +333,21 @@ class SalesAgent:
         if "demo" in last_ai and YES_RE.match(text):
             self.facts["wants_demo"] = True
 
+        pains = self.facts.setdefault("pains", [])
+        for key, rx in PAIN_RES.items():
+            if key not in pains and rx.search(text):
+                pains.append(key)
+
     def _context_text(self) -> str:
         f = self.facts
+        pains = f.get("pains", [])
         known = []
         if f.get("current_tool"):
             known.append(f"they currently track leads in {f['current_tool']}")
         if f.get("team_size"):
             known.append(f"their sales team has about {f['team_size']} people")
+        if pains:
+            known.append("their problem: " + "; ".join(PAIN_LABELS[p] for p in pains))
         if f.get("asked_price"):
             known.append("they asked about pricing")
         if f.get("wants_demo"):
@@ -214,19 +357,29 @@ class SalesAgent:
         if known:
             text += "\nWHAT YOU ALREADY KNOW (never ask for these again): " + "; ".join(known) + "."
 
+        self._case_key = None
         if self.email_confirmed and (f.get("wants_demo") or f.get("asked_price")):
             stage = ("WRAP-UP - the email is confirmed and they want a demo or price. Do NOT ask "
                      "discovery questions. Confirm the next step in one sentence, then ask if "
                      "they have any other question.")
-        elif f.get("wants_demo") or f.get("asked_price") or self.buying_intent >= 70:
-            stage = ("CLOSE - they show buying interest. Offer the free demo this week and "
-                     "get their email if it is not collected yet.")
+        elif f.get("wants_demo") or f.get("asked_price"):
+            stage = ("CLOSE - they asked for a demo or price. Answer it, offer the free demo this "
+                     "week, and get their email if it is not collected yet.")
+        elif pains:
+            stage = ("PITCH - they told you a real problem. First say it back in ONE short clause using "
+                     "THEIR words. Then give the example below in one or two sentences, as 'for example', "
+                     "and ask if a free demo this week would help them see it.")
+            self._case_key = next((p for p in pains if p not in self.used_cases), None)
+            if self._case_key:
+                text += f"\nEXAMPLE TO USE (rephrase in your own words): {USE_CASES[self._case_key]}"
         elif f.get("current_tool") and f.get("team_size"):
-            stage = ("CLOSE - you know their tool and team size. Pitch the one best-matching "
-                     "feature and offer the free demo this week.")
+            stage = ("PAIN-PROBE - you know their tool and team size but NOT what goes wrong. Do NOT pitch "
+                     "and do NOT offer the demo yet. Ask ONE open question about a real situation, e.g. "
+                     "what happens when a new lead comes in and the rep is busy, or how they remember "
+                     "follow-ups.")
         elif f.get("current_tool"):
-            stage = ("PITCH - connect the pain of their current tool to ONE matching feature, "
-                     "then ask how big their sales team is.")
+            stage = ("DISCOVERY - acknowledge their tool in a few words, then ask how big their sales "
+                     "team is. No pitch yet.")
         else:
             stage = ("DISCOVERY - find out what they use today to track leads and how big "
                      "the team is, one question at a time.")
@@ -257,24 +410,101 @@ class SalesAgent:
                     f"{self.customer_email} after this call. Goodbye!")
         return f"Thanks for your time, {self.customer_name}! Have a great day. Goodbye!"
 
+    def _confirm_details(self) -> str:
+        """Read back what we have and ask the customer to confirm it."""
+        f = self.facts
+        if not self.customer_email:
+            self.stage, self.awaiting_email = "change", "new"
+            return ASK_EMAIL_REPLY
+        bits = [f"your name is {self.customer_name}", f"your email is {self.customer_email}"]
+        if f.get("current_tool") and f.get("team_size"):
+            bits.append(f"you track leads in {f['current_tool']} with a team of {f['team_size']}")
+        bits.append("you'd like a free demo this week" if f.get("wants_demo")
+                    else "you'd like the product details by email")
+        self.stage = "confirm"
+        return ("Before we wrap up, let me confirm: " + ", ".join(bits[:-1]) + ", and "
+                + bits[-1] + ". Is that all correct?")
+
     def _scripted_reply(self, text: str, new_email: str):
         """Return (reply, end_call) for turns the code must handle itself, else None."""
+        t = text.strip()
+        sit, name = self.situation, self.customer_name
+
+        # ---- situations the code handles itself ----
+        if sit == "dnc":
+            self.stage = "closing"
+            self.facts["do_not_call"] = True
+            return say("dnc", self.lang, name=name), True
+        if self.stage == "callback":                       # they are telling us a good time
+            if CONTINUE_RE.search(t):                      # "no, go ahead, I have time"
+                self.stage = None
+                return None
+            self.facts["callback"] = t
+            self.stage = "closing"
+            return say("callback_done", self.lang, name=name, when=t), True
+        if sit == "bot":                                   # honest answer, always
+            return say("bot", self.lang), False
+        if sit in ("human", "busy"):
+            self.stage = "callback"
+            return say(sit, self.lang, name=name), False
+        if sit == "decline":                               # 1st: gentle probe (LLM), 2nd: close
+            self.decline_count += 1
+            if self.decline_count >= 2:
+                self.stage = "closing"
+                return say("decline_close", self.lang, name=name), True
+
         # 1. the customer typed / said an email address
         if new_email:
             changed = bool(self.customer_email) and new_email.lower() != self.customer_email.lower()
             self.customer_email = new_email
             self.email_confirmed = True
             self.awaiting_email = None
+            self.promised = True
+            if self.stage in ("confirm", "change"):
+                return "Thanks, I've updated it. " + self._confirm_details(), False
+            self.stage = "anything_else"
             lead = "Thanks, I've updated it." if changed else "Thanks!"
             return (f"{lead} I'll send the details to {new_email} after the call. "
                     "Anything else you'd like to know?"), False
 
         # 2. goodbye -> real goodbye + hang up
-        if BYE_RE.search(text):
+        if BYE_RE.search(t):
+            self.stage = "closing"
             return self._goodbye(), True
 
-        # 3. "do you know my email?" -> read it back and ask to confirm
-        if EMAIL_ASK_RE.search(text):
+        # 3. the customer is answering "is all that correct?"
+        if self.stage == "confirm":
+            m = NAME_RE.search(t)
+            if m:                                                 # "my name is Rahul"
+                self.customer_name = m.group(1).strip().title()
+                return "Thanks, I've updated the name. " + self._confirm_details(), False
+            if NO_RE.match(t):
+                self.stage = "change"
+                return ("No problem. What should I correct? You can say the right email "
+                        "or tell me what to change."), False
+            if YES_RE.match(t):
+                self.stage = "closing"
+                return self._goodbye(), True
+            if len(re.findall(r"\w+", t)) <= 4 and "?" not in t:
+                return say("confirm_again", self.lang), False     # unclear short answer: ask again
+            self._reask, self.stage = True, None                  # a real side question: answer, then re-ask
+            return None
+
+        # 4. the customer is correcting something
+        if self.stage == "change":
+            if self.awaiting_email == "new":
+                return "Sorry, I didn't catch the email. Could you say it once more, slowly?", False
+            m = NAME_RE.search(t)
+            if m:
+                self.customer_name = m.group(1).strip().title()
+                return "Thanks, I've updated the name. " + self._confirm_details(), False
+            if DONE_RE.match(t) or YES_RE.match(t):
+                self.stage = "closing"
+                return self._goodbye(), True
+            return "Got it, I've noted that for our team. " + self._confirm_details(), False
+
+        # 5. "do you know my email?" -> read it back and ask to confirm
+        if EMAIL_ASK_RE.search(t):
             if self.customer_email:
                 self.awaiting_email = "confirm"
                 return (f"Yes, I have {self.customer_email}. "
@@ -282,19 +512,19 @@ class SalesAgent:
             self.awaiting_email = "new"
             return ASK_EMAIL_REPLY, False
 
-        # 4. answer to "is that the right address?"
+        # 6. answer to "is that the right address?"
         if self.awaiting_email == "confirm":
-            if YES_RE.match(text):
-                self.email_confirmed = True
-                self.awaiting_email = None
+            if YES_RE.match(t):
+                self.email_confirmed, self.awaiting_email = True, None
+                self.promised, self.stage = True, "anything_else"
                 return (f"Perfect, I'll send the details to {self.customer_email} after the "
                         "call. Anything else you'd like to know?"), False
-            if NO_RE.match(text):
+            if NO_RE.match(t):
                 self.awaiting_email = "new"
                 return "No problem. What's the best email address to send the details to?", False
 
-        # 5. "send me the details" -> ask WHICH address (once)
-        if SEND_RE.search(text) and not self.email_confirmed:
+        # 7. "send me the details" -> ask WHICH address (once)
+        if SEND_RE.search(t) and not self.email_confirmed:
             if self.customer_email:
                 self.awaiting_email = "confirm"
                 return (f"Sure! Should I send the details to {self.customer_email}, "
@@ -302,10 +532,23 @@ class SalesAgent:
             self.awaiting_email = "new"
             return ASK_EMAIL_REPLY, False
 
-        # 6. "no / nothing" after "anything else?" -> close politely
-        if re.search(r"anything else|any other question|any questions", self._last_ai().lower()) \
-                and DONE_RE.match(text):
-            return self._goodbye(), True
+        # 8. the customer is answering "anything else you'd like to know?"
+        if self.stage == "anything_else":
+            if MORE_RE.search(t):
+                self._reask, self.stage = True, None
+                return None
+            if DONE_RE.match(t) or ACK_RE.fullmatch(t):
+                return self._confirm_details(), False
+            if YES_ONLY_RE.fullmatch(t):
+                self.stage = None
+                return "Of course, go ahead. What would you like to know?", False
+            self._reask, self.stage = True, None       # any other text is a real question
+            return None
+
+        # 9. bare "ok" after we already told them the next step -> ask if they need anything else
+        if ACK_RE.fullmatch(t) and self.promised and self.stage is None:
+            self.stage = "anything_else"
+            return "Is there anything else you'd like to know about CloudDesk?", False
 
         return None
 
@@ -313,6 +556,8 @@ class SalesAgent:
 
     def _fallback_reply(self, text: str) -> str:
         """Used ONLY when the LLM fails twice. Context-aware, never 'say that again'."""
+        if self.lang == "hi":
+            return say("fallback", "hi")
         self._fallback_count += 1
         f = self.facts
 
@@ -330,8 +575,11 @@ class SalesAgent:
             return ASK_EMAIL_REPLY
         if f.get("current_tool"):
             if f.get("team_size"):
-                return ("That's a good size for a shared pipeline. "
-                        "Want a free demo this week to see it?")
+                if f.get("pains"):
+                    return ("That's a common problem. Want a free demo this week to see how "
+                            "CloudDesk handles it?")
+                return ("Got it. When a new lead comes in and the rep is busy, how do you make "
+                        "sure the follow-up doesn't get missed?")
             return (f"{f['current_tool'].capitalize()} works at first, but it gets messy as "
                     "the team grows. How many people are on your sales team?")
         if YES_RE.match(text):
@@ -346,9 +594,11 @@ class SalesAgent:
 
     def _ask_llm(self, history_text: str, extra: str = "") -> str:
         """Ask the model (2 attempts). Returns '' if it failed. Updates the live signals."""
+        hint = ("\n\n(Reply in natural spoken Hinglish, Hindi words in Roman letters.)"
+                if self.lang == "hi" else "")
         for attempt in (1, 2):
             try:
-                turn = run_reply(self._system_text() + extra, self.history, history_text)
+                turn = run_reply(self._system_text() + extra, self.history, history_text + hint)
                 candidate = (turn.reply or "").strip()
                 if not candidate:
                     logging.error("LLM returned an EMPTY reply (attempt %d)", attempt)
@@ -365,11 +615,24 @@ class SalesAgent:
         return ""
 
     def _is_repeat(self, reply: str) -> bool:
-        seen = {m["content"].strip().lower() for m in self.history if m["role"] == "assistant"}
-        return reply.strip().lower() in seen
+        """True if the reply is the same as, or nearly the same as, one of the last 3 agent lines."""
+        r = reply.strip().lower()
+        recent = [m["content"].strip().lower() for m in self.history if m["role"] == "assistant"][-3:]
+        return any(r == s or difflib.SequenceMatcher(None, r, s).ratio() > 0.8 for s in recent)
 
-    def _commit(self, history_text: str, reply: str, end_call: bool = False) -> dict:
+    def _progress_reply(self, text: str) -> str:
+        """The model repeated itself twice: move the call forward in code instead."""
+        if self.stage is None and (self.promised or self.email_confirmed or self.facts.get("wants_demo")):
+            self.stage = "anything_else"
+            return "Is there anything else you'd like to know about CloudDesk?"
+        return self._fallback_reply(text)
+
+    def _commit(self, history_text: str, reply: str, end_call: bool = False,
+                lang: str | None = None) -> dict:
         """Store the turn (emails masked in history) and build the packet for the websocket."""
+        if NOTED_RE.search(reply):
+            self.promised = True
+        reply = localize(reply, self.lang)          # scripted English lines -> Hinglish when needed
         self.history.append({"role": "user", "content": history_text})
         self.history.append({"role": "assistant", "content": EMAIL_RE.sub("[email address]", reply)})
         return {
@@ -379,16 +642,39 @@ class SalesAgent:
             "sentiment": self.sentiment,
             "topic": self.topic,
             "end_call": end_call,        # the browser hangs up after speaking this line
+            "lang": lang or self.lang,   # the browser sends this to TTS to pick the voice language
         }
 
     def generate_reply(self, customer_text: str) -> dict:
         """One conversation turn. Returns a packet ready to broadcast over WS."""
         self.turn_count += 1
-
+        t = customer_text.strip()
         # The raw address NEVER reaches the model or the history.
         found = EMAIL_RE.search(customer_text)
         new_email = found.group(0).strip() if found else ""
         history_text = EMAIL_RE.sub("[email address provided]", customer_text)
+
+        # ---- first answer after the greeting: "Hindi or English?" ----
+        if self.stage == "lang_choice":
+            picked = pick_language(t)
+            if picked:
+                self.stage = None
+                self.lang, self.lang_locked = picked, True
+                self._update_facts(history_text)
+                return self._commit(history_text, say("lang_set", self.lang, name=self.customer_name))
+            if len(re.findall(r"\w+", t)) <= 2 and not self._lang_retried:
+                self._lang_retried = True                      # "Hello?" -> ask once more
+                return self._commit(history_text, say("lang_again", "hi"), lang="hi")
+            self.stage = None                                  # they just answered: carry on below
+
+        # ---- language and situation for THIS turn ----
+        self.lang = next_language(t, self.lang, sticky=self.lang_locked and self.lang == "hi")
+        self.situation = detect_situation(t)
+        if self.situation == "decline" and self.stage in ("anything_else", "confirm", "change"):
+            self.situation = None                   # "no thanks" here just means "I'm done"
+        short = len(re.findall(r"\w+", t)) <= 2 and bool(ACK_RE.fullmatch(t))
+        self.short_streak = self.short_streak + 1 if short else 0
+
         self._update_facts(history_text)
 
         scripted = self._scripted_reply(customer_text, new_email)
@@ -396,11 +682,25 @@ class SalesAgent:
             reply, end_call = scripted
             return self._commit(history_text, reply, end_call)
 
-        reply = self._ask_llm(history_text)
-        if reply and self._is_repeat(reply):
-            retry = self._ask_llm(history_text, REPEAT_NOTE)   # ask once more, no canned swap
-            if retry:
+        # ---- the model writes this reply ----
+        reask, self._reask = self._reask, False
+        note = language_note(self.lang)
+        if self.situation:
+            note += "\n" + SITUATION_NOTES.get(self.situation, "")
+        elif self.short_streak >= 3:
+            note += "\n" + SITUATION_NOTES["bored"]
+        elif short:
+            note += ("\nThe customer only acknowledged. Do NOT repeat or rephrase your last line. "
+                     "Move forward with ONE new point or ONE new question.")
+
+        reply = self._ask_llm(history_text, note)
+        if reply and self.lang == "hi" and looks_english(reply):
+            retry = self._ask_llm(history_text, note + HI_FORCE)
+            if retry and not looks_english(retry):
                 reply = retry
+        if reply and self._is_repeat(reply):
+            retry = self._ask_llm(history_text, REPEAT_NOTE + note)
+            reply = retry if (retry and not self._is_repeat(retry)) else self._progress_reply(history_text)
         if not reply:
             reply = self._fallback_reply(history_text)
 
@@ -411,17 +711,26 @@ class SalesAgent:
         if not self.customer_email and "?" not in reply and PROMISE_RE.search(reply):
             reply = ASK_EMAIL_REPLY
 
+        if self._case_key:                          # this use-case example has now been told
+            self.used_cases.add(self._case_key)
+            self._case_key = None
+
+        # Closing flow, but never bolt "anything else?" onto an apology or a calming reply
+        calm = self.situation in ("angry", "trust", "confused", "decline")
+        if self.stage is None and not calm and "?" not in reply and (reask or NOTED_RE.search(reply)):
+            reply = reply.rstrip() + " Is there anything else you'd like to know?"
+            self.stage = "anything_else"
+
         return self._commit(history_text, reply)
 
     def opening_message(self) -> dict:
-        # Static text (no LLM call) and short, so the first words are heard quickly.
-        text = (
-            f"Hi {self.customer_name}, this is Aria from Voxora AI. "
-            "Quick question - how are you managing your customer leads today?"
-        )
+        """Static greeting (no LLM call): asks which language the customer prefers."""
+        text = (f"Namaste {self.customer_name}, main Aria bol rahi hoon, Voxora AI se. "
+                "Aap Hindi mein baat karna pasand karenge, ya English mein?")
         self.history.append({"role": "assistant", "content": text})
+        self.stage = "lang_choice"
         return {"sender": "ai", "text": text, "buying_intent": self.buying_intent,
-                "sentiment": self.sentiment, "topic": "General", "end_call": False}
+                "sentiment": self.sentiment, "topic": "General", "end_call": False, "lang": "hi"}
 
     # ---------- end of call ----------
 
