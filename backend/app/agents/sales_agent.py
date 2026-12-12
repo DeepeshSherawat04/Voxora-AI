@@ -10,22 +10,28 @@ What this version does
     not interested (probe once, then close), angry, mistrust, confused, bored.
   * Closing flow in code (the model is not trusted with it):
         "anything else?" -> confirm details -> "yes / theek hai" -> goodbye (end_call=True)
+  * A preferred demo time ("kal subah 10 baje") is noted in code, never asked or booked by the model.
+  * A mis-heard "haan" ("Han", "Hann", "Hahn") still counts as yes at the confirm questions.
+  * Replies that leak internal prompt notes ("COLLECTED") or ask for a day/time are thrown away.
+  * Every packet carries "speech": the text for the TTS voice (emails spoken, tricky words respelled).
   * Fuzzy repeat detection, no fake bookings, no email promises without an address.
 """
 import difflib
 import logging
 import re
+import time
 from typing import List
 
 import groq
 
-from app.agents.situations import (HI_FORCE, SITUATION_NOTES, detect_situation, hindi_score,
-                                   language_note, localize, looks_english, next_language,
-                                   pick_language, say)
+from app.agents.situations import (HI_FORCE, SITUATION_NOTES, detect_situation, fuzzy_yes,
+                                   hindi_score, language_note, localize, looks_english,
+                                   next_language, pick_language, say, speech_text)
 from app.langchain_core.chains import run_reply, run_summary
 from app.models.schemas import CallSummary
 
-MAX_TURNS = 14  # safety valve: agent steers to a close after this
+MAX_TURNS = 14        # safety valve: agent steers to a close after this
+HISTORY_WINDOW = 10   # only the last N messages go to the model (shorter prompt = faster reply)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -105,14 +111,16 @@ _LEAD = r"^[\s.,!?'\"-]*(?:(?:bhai|yaar|sir|madam|boss)[\s,]+)?"
 _PUNCT = r"[\s.,!?'\"\u0964\u0965-]*"
 
 YES_RE = re.compile(
-    _LEAD + r"(?:yes|yeah|yep|yup|sure|ok|okay|haan|haa|ha|han ji|hanji|ji haan|ji|bilkul|i am|i do|"
+    _LEAD + r"(?:yes|yeah|yep|yup|sure|ok|okay|haan|haa|ha|han ji|hanji|ha ji|haanji|han|hann|hahn|"
+    r"ji haan|ji|bilkul|i am|i do|"
     r"of course|correct|perfect|absolutely|that'?s (?:fine|right|correct)|theek hai|thik hai|theek|thik|"
     r"sahi hai|sahi|हाँ|हां|जी|बिल्कुल|ठीक है|ठीक|सही)" + _R, re.IGNORECASE)
 NO_RE = re.compile(
-    _LEAD + r"(?:no|nope|nah|naa|nahi|nhi|nahin|nai|na|ji nahi|ji nhi|galat|wrong|different|another|other|"
+    _LEAD + r"(?:no|nope|nah|naa|nahi|nhi|nahin|nahee|nahe|naahi|nai|na|ji nahi|ji nhi|galat|wrong|"
+    r"different|another|other|"
     r"नहीं|नही|गलत)" + _R, re.IGNORECASE)
 DONE_RE = re.compile(
-    _LEAD + r"(?:no|nope|nah|nahi|nhi|nahin|nothing(?: else)?|that'?s (?:all|it)|all good|i'?m (?:good|fine|done)|"
+    _LEAD + r"(?:no|nope|nah|nahi|nhi|nahin|nahee|nothing(?: else)?|that'?s (?:all|it)|all good|i'?m (?:good|fine|done)|"
     r"i am (?:good|fine|done)|no (?:more )?questions?|no more|bas itna|bas|that will be all|कुछ नहीं|बस)" + _R,
     re.IGNORECASE)
 # a bare acknowledgement (whole message): "ok", "okay", "theek hai", "achha", "thanks" ...
@@ -139,6 +147,12 @@ CONTINUE_RE = re.compile(
 # "my name is Rahul" (used when the customer corrects the name at the confirm step)
 NAME_RE = re.compile(r"(?:my name is|name is|mera naam|naam)\s+([A-Za-z\u0900-\u097F]{2,20})",
                      re.IGNORECASE)
+# the customer names a day / time ("kal subah 10 baje", "tomorrow at 4 pm", "Monday morning")
+TIME_RE = re.compile(
+    r"\b(baje|subah|shaam|sham|dopahar|raat|kal|parso|aaj|tomorrow|today|tonight|morning|afternoon|"
+    r"evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somvar|mangalvar|budhvar|"
+    r"guruvar|shukravar|shanivar|ravivar|o'?clock|\d{1,2}(?::\d{2})?\s?(?:am|pm))\b"
+    r"|\b\d{1,2}:\d{2}\b", re.IGNORECASE)
 
 # ------------------------------------------------------------------------------------
 # other intent detectors
@@ -165,6 +179,14 @@ PROMISE_RE = re.compile(
     r"|\b(send|share)\b.*\b(details|pricing|overview)\b",
     re.IGNORECASE,
 )
+# a model draft that repeats our own internal prompt notes (case-sensitive on purpose)
+LEAK_RE = re.compile(
+    r"COLLECTED|NOT collected|CONVERSATION STAGE|WHAT YOU ALREADY KNOW|EXAMPLE TO USE|"
+    r"internal note|Customer (?:email|name):")
+# a model draft that asks the customer for a day / time (we have no calendar, the code notes times)
+ASK_TIME_RE = re.compile(
+    r"(?:kaun\s?sa|which|what)\s+(?:din|day|samay|date)\b|din aur samay|day and time|date and time",
+    re.IGNORECASE)
 ASK_EMAIL_REPLY = "Sure! What's the best email address to send the details to?"
 SAFE_TIME_REPLY = ("Noted! I've marked that as your preferred time, and our team will confirm "
                    "the demo by email.")
@@ -287,6 +309,9 @@ Rules:
     numbers and names in full so nothing is lost on the phone. This rule overrides rule 2.
 39. DON'T SELL TO A MOOD. A polite but bored customer gets a reply that makes THEIR life easier (one
     relevant example, or an email to read later). A talkative customer gets a longer, warmer answer.
+40. NEVER ASK FOR A DAY, DATE OR TIME. You have no calendar: our team proposes the demo time by email.
+    If the customer volunteers a time, the system notes it. Also never repeat the internal notes at
+    the end of this prompt (words like COLLECTED or STAGE) - they are for you, not for the customer.
 """
 
 
@@ -316,6 +341,8 @@ class SalesAgent:
         self.short_streak = 0
         self.used_cases = set()         # use-case examples already told, never repeat one
         self._case_key = None
+        self._turn_start = 0.0          # latency logging
+        self._llm_ms = 0
 
     # ---------- memory + stage ----------
 
@@ -364,6 +391,8 @@ class SalesAgent:
             known.append("they asked about pricing")
         if f.get("wants_demo"):
             known.append("they are interested in a demo")
+        if f.get("preferred_time"):
+            known.append("they gave a preferred demo time, which is already noted")
 
         text = ""
         if known:
@@ -402,9 +431,9 @@ class SalesAgent:
         """Build the system prompt text (the rules Aria must follow this turn)."""
         extra = f"\nCustomer name: {self.customer_name}."
         if self.customer_email:
-            extra += "\nCustomer email: COLLECTED. Do not ask for it again."
+            extra += "\nCustomer email: COLLECTED (internal note, never say this word aloud). Do not ask for it again."
         else:
-            extra += ("\nCustomer email: NOT collected yet. Ask for it before "
+            extra += ("\nCustomer email: NOT collected yet (internal note). Ask for it before "
                       "promising to email anything.")
         extra += self._context_text()
         if self.turn_count >= MAX_TURNS:
@@ -451,9 +480,10 @@ class SalesAgent:
             if CONTINUE_RE.search(t):                      # "no, go ahead, I have time"
                 self.stage = None
                 return None
-            self.facts["callback"] = t
+            when = t.strip(" .!?,\u0964")                  # no trailing "." from speech-to-text
+            self.facts["callback"] = when
             self.stage = "closing"
-            return say("callback_done", self.lang, name=name, when=t), True
+            return say("callback_done", self.lang, name=name, when=when), True
         if sit == "bot":                                   # honest answer, always
             return say("bot", self.lang), False
         if sit in ("human", "busy"):
@@ -484,6 +514,20 @@ class SalesAgent:
             self.stage = "closing"
             return self._goodbye(), True
 
+        # 2b. the customer names a preferred demo time -> note it in code, never ask or book it
+        if (self.stage in (None, "anything_else")
+                and (self.facts.get("wants_demo") or self.promised)
+                and TIME_RE.search(t) and "?" not in t
+                and len(re.findall(r"\w+", t)) <= 10):
+            when = t.strip(" .!?,\u0964")
+            self.facts["preferred_time"] = when
+            self.promised = True
+            if not self.customer_email:                    # we still owe them an address
+                self.awaiting_email = "new"
+                return ASK_EMAIL_REPLY, False
+            self.stage = "anything_else"
+            return say("time_noted", self.lang, name=name, when=when), False
+
         # 3. the customer is answering "is all that correct?"
         if self.stage == "confirm":
             m = NAME_RE.search(t)
@@ -494,7 +538,7 @@ class SalesAgent:
                 self.stage = "change"
                 return ("No problem. What should I correct? You can say the right email "
                         "or tell me what to change."), False
-            if YES_RE.match(t):
+            if YES_RE.match(t) or fuzzy_yes(t):                   # "haan" / mis-heard "Han", "Hann"
                 self.stage = "closing"
                 return self._goodbye(), True
             if len(re.findall(r"\w+", t)) <= 4 and "?" not in t:
@@ -510,7 +554,7 @@ class SalesAgent:
             if m:
                 self.customer_name = m.group(1).strip().title()
                 return "Thanks, I've updated the name. " + self._confirm_details(), False
-            if DONE_RE.match(t) or YES_RE.match(t):
+            if DONE_RE.match(t) or YES_RE.match(t) or fuzzy_yes(t):
                 self.stage = "closing"
                 return self._goodbye(), True
             return "Got it, I've noted that for our team. " + self._confirm_details(), False
@@ -526,7 +570,7 @@ class SalesAgent:
 
         # 6. answer to "is that the right address?"
         if self.awaiting_email == "confirm":
-            if YES_RE.match(t):
+            if YES_RE.match(t) or fuzzy_yes(t):
                 self.email_confirmed, self.awaiting_email = True, None
                 self.promised, self.stage = True, "anything_else"
                 return (f"Perfect, I'll send the details to {self.customer_email} after the "
@@ -569,6 +613,10 @@ class SalesAgent:
     def _fallback_reply(self, text: str) -> str:
         """Used ONLY when the LLM fails twice. Context-aware, never 'say that again'."""
         if self.lang == "hi":
+            # once the next step is promised, never fall back to an old discovery question
+            if self.promised or self.facts.get("wants_demo"):
+                self.stage = "anything_else"
+                return "Is there anything else you'd like to know about CloudDesk?"  # -> Hinglish in _commit
             return say("fallback", "hi")
         self._fallback_count += 1
         f = self.facts
@@ -585,6 +633,9 @@ class SalesAgent:
                 return ("Great, our team will schedule a free demo this week "
                         "and I'll email you the details after the call.")
             return ASK_EMAIL_REPLY
+        if self.promised or f.get("wants_demo"):
+            self.stage = "anything_else"
+            return "Is there anything else you'd like to know about CloudDesk?"
         if f.get("current_tool"):
             if f.get("team_size"):
                 if f.get("pains"):
@@ -608,12 +659,18 @@ class SalesAgent:
         """Ask the model (2 attempts). Returns '' if it failed. Updates the live signals."""
         hint = ("\n\n(Reply in natural spoken Hinglish, Hindi words in Roman letters.)"
                 if self.lang == "hi" else "")
+        recent = self.history[-HISTORY_WINDOW:]       # shorter prompt = faster reply
         for attempt in (1, 2):
+            t0 = time.perf_counter()
             try:
-                turn = run_reply(self._system_text() + extra, self.history, history_text + hint)
+                turn = run_reply(self._system_text() + extra, recent, history_text + hint)
+                self._llm_ms += int((time.perf_counter() - t0) * 1000)
                 candidate = (turn.reply or "").strip()
                 if not candidate:
                     logging.error("LLM returned an EMPTY reply (attempt %d)", attempt)
+                    continue
+                if LEAK_RE.search(candidate) or ASK_TIME_RE.search(candidate):
+                    logging.warning("LLM draft rejected (leak / asks for a time): %r", candidate)
                     continue
                 self.buying_intent = round(0.6 * turn.buying_intent + 0.4 * self.buying_intent)
                 self.sentiment = turn.sentiment
@@ -623,6 +680,7 @@ class SalesAgent:
                 logging.exception("Groq model not found")
                 return ""
             except Exception:
+                self._llm_ms += int((time.perf_counter() - t0) * 1000)
                 logging.exception("Groq reply failed (attempt %d)", attempt)
         return ""
 
@@ -667,18 +725,25 @@ class SalesAgent:
         reply = localize(reply, self.lang)          # scripted English lines -> Hinglish when needed
         self.history.append({"role": "user", "content": history_text})
         self.history.append({"role": "assistant", "content": EMAIL_RE.sub("[email address]", reply)})
+        if self._turn_start:
+            logging.info("[latency] backend turn=%d total=%dms llm=%dms",
+                         self.turn_count, int((time.perf_counter() - self._turn_start) * 1000),
+                         self._llm_ms)
+        out_lang = lang or self.lang
         return {
             "sender": "ai",
-            "text": reply,
+            "text": reply,                          # what the transcript shows
+            "speech": speech_text(reply, out_lang), # what the TTS voice should say (use this for audio)
             "buying_intent": self.buying_intent,
             "sentiment": self.sentiment,
             "topic": self.topic,
             "end_call": end_call,        # the browser hangs up after speaking this line
-            "lang": lang or self.lang,   # the browser sends this to TTS to pick the voice language
+            "lang": out_lang,            # the browser sends this to TTS to pick the voice language
         }
 
     def generate_reply(self, customer_text: str) -> dict:
         """One conversation turn. Returns a packet ready to broadcast over WS."""
+        self._turn_start, self._llm_ms = time.perf_counter(), 0
         self.turn_count += 1
         t = customer_text.strip()
         # The raw address NEVER reaches the model or the history.
@@ -769,8 +834,9 @@ class SalesAgent:
                 "Aap Hindi mein baat karna pasand karenge, ya English mein?")
         self.history.append({"role": "assistant", "content": text})
         self.stage = "lang_choice"
-        return {"sender": "ai", "text": text, "buying_intent": self.buying_intent,
-                "sentiment": self.sentiment, "topic": "General", "end_call": False, "lang": "hi"}
+        return {"sender": "ai", "text": text, "speech": speech_text(text, "hi"),
+                "buying_intent": self.buying_intent, "sentiment": self.sentiment,
+                "topic": "General", "end_call": False, "lang": "hi"}
 
     # ---------- end of call ----------
 

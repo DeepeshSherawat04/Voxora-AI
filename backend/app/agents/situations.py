@@ -6,7 +6,9 @@ Cheap regex only, no LLM calls. Provides:
   - situation detection: detect_situation(), SITUATION_NOTES
   - scripted lines:      say()            (English + Hinglish)
   - localisation:        localize()       (known English scripted sentences -> Hinglish)
+  - speech helpers:      fuzzy_yes(), speech_text()   (mis-heard "haan", TTS pronunciation)
 """
+import difflib
 import re
 
 _L = r"(?<![\w\u0900-\u097F])"
@@ -91,8 +93,19 @@ _NEG_HI = re.compile(r"hindi\s*(?:nahi|nhi|no|not)\b|(?:no|not)\s+hindi|english\
 _NEG_EN = re.compile(r"english\s*(?:nahi|nhi|no|not)\b|(?:no|not)\s+english|hindi\s+only|sirf hindi|only hindi", re.I)
 
 
+def _fuzzy_has(text: str, target: str, cutoff: float) -> bool:
+    """True if any word of `text` looks like `target` ("Shinde" ~ "hindi")."""
+    for w in re.findall(r"[a-z]+", (text or "").lower()):
+        if len(w) >= 4 and difflib.SequenceMatcher(None, w, target).ratio() >= cutoff:
+            return True
+    return False
+
+
 def pick_language(text: str):
-    """'hi', 'en', or None if the answer doesn't say. 'Hindi and English' counts as Hinglish."""
+    """'hi', 'en', or None if the answer doesn't say. 'Hindi and English' counts as Hinglish.
+
+    Speech recognition often mangles the word "Hindi" ("Shinde", "Indi", "Hendi"), so after the
+    exact checks we also accept a close-sounding word."""
     t = text or ""
     if _NEG_HI.search(t):
         return "en"
@@ -103,7 +116,34 @@ def pick_language(text: str):
         return "hi"
     if en:
         return "en"
-    return "hi" if _DEVANAGARI.search(t) else None
+    if _DEVANAGARI.search(t):
+        return "hi"
+    if _fuzzy_has(t, "hindi", 0.7):
+        return "hi"
+    if _fuzzy_has(t, "english", 0.75):
+        return "en"
+    return None
+
+
+# ---------------- a mis-heard "haan" ----------------
+_YES_WORDS = {"haan", "han", "hann", "hahn", "haa", "ha", "haanji", "hanji", "hun", "hon", "haam",
+              "yes", "yeah", "yep", "yup", "ji", "jee", "hmm"}
+_NOT_YES = {"nahi", "nhi", "nahin", "no", "nope", "nah", "na", "nai", "galat", "wrong"}
+
+
+def fuzzy_yes(text: str) -> bool:
+    """Short answer that sounds like 'haan' ("Han.", "Hann", "Hahn", "Hang").
+
+    Use ONLY where a yes/no is expected (the confirm questions). Never use it on free speech."""
+    words = re.findall(r"[a-z\u0900-\u097F]+", (text or "").lower())
+    if not words or len(words) > 3 or any(w in _NOT_YES for w in words):
+        return False
+    for w in words:
+        if w in _YES_WORDS:
+            return True
+        if re.fullmatch(r"[a-z]{2,6}", w) and difflib.SequenceMatcher(None, w, "haan").ratio() >= 0.75:
+            return True
+    return False
 
 
 # Words that show a reply is really Hinglish. NOTE: no plain English words in here ("is", "me", ...).
@@ -218,6 +258,9 @@ _SCRIPTS = {
     "callback_done": {
         "en": "Thank you, {name}. I've noted: {when}. Our team will call you then. Goodbye!",
         "hi": "Shukriya, {name}. Maine note kar liya: {when}. Hamari team tab aapko call karegi. Goodbye!"},
+    "time_noted": {
+        "en": "Noted, {name}! I've marked {when} as your preferred time, and our team will confirm the demo by email. Anything else you'd like to know?",
+        "hi": "Note kar liya, {name}! Maine {when} aapka preferred time mark kar diya hai, hamari team email par demo confirm karegi. Aur kuch jaanna chahenge?"},
     "decline_close": {
         "en": "Understood, {name}, thank you for your time. If you ever want to look at it again, we're here. Goodbye!",
         "hi": "Samajh gayi, {name}, aapke samay ke liye shukriya. Kabhi zarurat ho toh hum yahin hain. Goodbye!"},
@@ -295,3 +338,33 @@ def localize(text: str, lang: str) -> str:
     for rx, repl in _HI_PATTERNS:
         text = rx.sub(repl, text)
     return text
+
+
+# =====================================================================================
+# Speech text: what the TTS voice should SAY (the transcript keeps the readable text)
+# =====================================================================================
+# Roman Hinglish is read with English letter sounds ("maaf" -> "muf"). Devanagari is read correctly.
+# Add a word here whenever you hear the voice mispronounce one.
+_SPEECH_WORDS_HI = [
+    (re.compile(r"\bmaaf\s+kijiye\b", re.I), "माफ़ कीजिए"),
+    (re.compile(r"\bmaafi\b", re.I), "माफ़ी"),
+    (re.compile(r"\bmaaf\b", re.I), "माफ़"),
+    (re.compile(r"\bshukriya\b", re.I), "शुक्रिया"),
+]
+_EMAIL_IN_TEXT = re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+
+
+def _spoken_email(m) -> str:
+    local = m.group(1).replace(".", " dot ").replace("_", " underscore ").replace("-", " dash ")
+    domain = m.group(2).replace(".", " dot ")
+    return f"{local} at {domain}"
+
+
+def speech_text(text: str, lang: str) -> str:
+    """Text for the TTS engine: emails are spelled the way people say them, and Hinglish
+    words the voice gets wrong are written in Devanagari."""
+    t = _EMAIL_IN_TEXT.sub(_spoken_email, text or "")
+    if lang == "hi":
+        for rx, repl in _SPEECH_WORDS_HI:
+            t = rx.sub(repl, t)
+    return t
