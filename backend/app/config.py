@@ -35,8 +35,8 @@ class Settings(BaseSettings):
     # Sanchita is Sarvam's top-ranked female persona for Hindi customer/sales
     # calls and a top pick for English too. The language tag in the ID is not
     # a restriction, so the same voice speaks en-IN and hi-IN.
-    SARVAM_TTS_SPEAKER: str = "sanchita_en_companion"      # en-IN replies
-    SARVAM_TTS_SPEAKER_HI: str = "sanchita_en_companion"   # hi-IN replies
+    SARVAM_TTS_SPEAKER: str = "ishita_enhi_companion"      # en-IN replies
+    SARVAM_TTS_SPEAKER_HI: str = "ishita_enhi_companion"   # hi-IN replies
 
     # Language codes per reply language (tts.py picks via _voice_for(lang)).
     SARVAM_LANGUAGE: str = "en-IN"
