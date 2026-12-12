@@ -26,7 +26,7 @@ import groq
 
 from app.agents.situations import (HI_FORCE, SITUATION_NOTES, detect_situation, fuzzy_yes,
                                    hindi_score, language_note, localize, looks_english,
-                                   next_language, pick_language, say, speech_text)
+                                   next_language, pick_language, say, speech_text, squash_letters)
 from app.langchain_core.chains import run_reply, run_summary
 from app.models.schemas import CallSummary
 
@@ -153,6 +153,8 @@ TIME_RE = re.compile(
     r"evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somvar|mangalvar|budhvar|"
     r"guruvar|shukravar|shanivar|ravivar|o'?clock|\d{1,2}(?::\d{2})?\s?(?:am|pm))\b"
     r"|\b\d{1,2}:\d{2}\b", re.IGNORECASE)
+# a clock hour inside a time answer ("11 baje", "4 pm")
+HOUR_RE = re.compile(r"\d|baje|o'?clock|\b(?:am|pm)\b", re.IGNORECASE)
 
 # ------------------------------------------------------------------------------------
 # other intent detectors
@@ -343,6 +345,9 @@ class SalesAgent:
         self._case_key = None
         self._turn_start = 0.0          # latency logging
         self._llm_ms = 0
+        self.ended = False              # the closing line was sent: ignore anything said after it
+        self._cb_partial = ""           # "kal subah" heard, still waiting for the hour
+        self._confirm_unclear = 0       # unclear answers to "is all that correct?"
 
     # ---------- memory + stage ----------
 
@@ -480,7 +485,14 @@ class SalesAgent:
             if CONTINUE_RE.search(t):                      # "no, go ahead, I have time"
                 self.stage = None
                 return None
-            when = t.strip(" .!?,\u0964")                  # no trailing "." from speech-to-text
+            clean = t.strip(" .!?,\u0964")                 # no trailing "." from speech-to-text
+            if not HOUR_RE.search(clean) and not self._cb_partial and TIME_RE.search(clean):
+                self._cb_partial = clean                   # "kal subah" only: ask for the hour once
+                return say("callback_hour", self.lang, name=name), False
+            when = clean
+            if self._cb_partial:                           # "kal subah" + "11 baje"
+                when = f"{self._cb_partial} {clean}" if HOUR_RE.search(clean) else self._cb_partial
+                self._cb_partial = ""
             self.facts["callback"] = when
             self.stage = "closing"
             return say("callback_done", self.lang, name=name, when=when), True
@@ -542,7 +554,9 @@ class SalesAgent:
                 self.stage = "closing"
                 return self._goodbye(), True
             if len(re.findall(r"\w+", t)) <= 4 and "?" not in t:
-                return say("confirm_again", self.lang), False     # unclear short answer: ask again
+                self._confirm_unclear += 1                        # unclear short answer: ask again,
+                key = "confirm_again" if self._confirm_unclear == 1 else "confirm_again2"
+                return say(key, self.lang), False                 # ...in different words the 2nd time
             self._reask, self.stage = True, None                  # a real side question: answer, then re-ask
             return None
 
@@ -617,6 +631,10 @@ class SalesAgent:
             if self.promised or self.facts.get("wants_demo"):
                 self.stage = "anything_else"
                 return "Is there anything else you'd like to know about CloudDesk?"  # -> Hinglish in _commit
+            if self.facts.get("current_tool") and not self.facts.get("team_size"):
+                return say("fallback_team", "hi")
+            if self.facts.get("pains"):
+                return say("fallback_demo", "hi")
             return say("fallback", "hi")
         self._fallback_count += 1
         f = self.facts
@@ -722,6 +740,8 @@ class SalesAgent:
         """Store the turn (emails masked in history) and build the packet for the websocket."""
         if NOTED_RE.search(reply):
             self.promised = True
+        if end_call:
+            self.ended = True
         reply = localize(reply, self.lang)          # scripted English lines -> Hinglish when needed
         self.history.append({"role": "user", "content": history_text})
         self.history.append({"role": "assistant", "content": EMAIL_RE.sub("[email address]", reply)})
@@ -745,6 +765,10 @@ class SalesAgent:
         """One conversation turn. Returns a packet ready to broadcast over WS."""
         self._turn_start, self._llm_ms = time.perf_counter(), 0
         self.turn_count += 1
+        customer_text = squash_letters(customer_text)   # "H A A N" -> "HAAN"
+        if self.ended:                                   # something said after we already said goodbye
+            return self._commit(customer_text, say("bye_again", self.lang, name=self.customer_name),
+                                end_call=True)
         t = customer_text.strip()
         # The raw address NEVER reaches the model or the history.
         found = EMAIL_RE.search(normalize_spoken_email(customer_text)) or EMAIL_RE.search(customer_text)

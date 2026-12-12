@@ -125,6 +125,16 @@ def pick_language(text: str):
     return None
 
 
+# ---------------- a "haan" that arrives spelled out ----------------
+def squash_letters(text: str) -> str:
+    """'H A A N' -> 'HAAN', 'N A H I' -> 'NAHI'.
+
+    Some speech recognizers spell a short word out letter by letter. Only runs of 2+ single
+    letters are joined, so 'I am busy' and 'a lead' are left alone."""
+    return re.sub(r"(?<![A-Za-z'])(?:[A-Za-z]\s+)+[A-Za-z](?![A-Za-z'])",
+                  lambda m: re.sub(r"\s+", "", m.group(0)), text or "")
+
+
 # ---------------- a mis-heard "haan" ----------------
 _YES_WORDS = {"haan", "han", "hann", "hahn", "haa", "ha", "haanji", "hanji", "hun", "hon", "haam",
               "yes", "yeah", "yep", "yup", "ji", "jee", "hmm"}
@@ -135,7 +145,7 @@ def fuzzy_yes(text: str) -> bool:
     """Short answer that sounds like 'haan' ("Han.", "Hann", "Hahn", "Hang").
 
     Use ONLY where a yes/no is expected (the confirm questions). Never use it on free speech."""
-    words = re.findall(r"[a-z\u0900-\u097F]+", (text or "").lower())
+    words = re.findall(r"[a-z\u0900-\u097F]+", squash_letters(text).lower())
     if not words or len(words) > 3 or any(w in _NOT_YES for w in words):
         return False
     for w in words:
@@ -181,7 +191,7 @@ SITUATIONS = [
                  r"number hata"])),
     ("bot", _rx([r"are you (a |an )?(real|human|robot|bot|ai|machine|computer|person)",
                  r"is this (a )?(robot|bot|recording|ai)", r"(robot|machine|insaan|real|ai) ho\b",
-                 r"robot hai"])),
+                 r"robot hai", r"\brobot\b"])),
     ("human", _rx([r"(talk|speak) to (a |an |some )?(human|person|manager|someone|executive|agent)",
                    r"human se", r"manager se", r"kisi insaan"])),
     ("trust", _rx([r"scam", r"fraud", r"fake", r"how did you get my (number|details|name)",
@@ -261,6 +271,21 @@ _SCRIPTS = {
     "time_noted": {
         "en": "Noted, {name}! I've marked {when} as your preferred time, and our team will confirm the demo by email. Anything else you'd like to know?",
         "hi": "Note kar liya, {name}! Maine {when} aapka preferred time mark kar diya hai, hamari team email par demo confirm karegi. Aur kuch jaanna chahenge?"},
+    "callback_hour": {
+        "en": "Sure, {name}. At what time tomorrow, roughly?",
+        "hi": "Theek hai, {name}. Kitne baje ke aaspaas call karein?"},
+    "bye_again": {
+        "en": "Thank you, {name}. Goodbye!",
+        "hi": "Shukriya, {name}. Goodbye!"},
+    "confirm_again2": {
+        "en": "No worries. If everything is right just say yes, or tell me what to change.",
+        "hi": "Koi baat nahi. Agar sab sahi hai toh bas yes bol dijiye, ya bataiye kya badalna hai."},
+    "fallback_team": {
+        "en": "Got it. How many people are on your sales team?",
+        "hi": "Samajh gayi. Aapki sales team mein kitne log hain?"},
+    "fallback_demo": {
+        "en": "That's a common problem. Would you like to see a free demo this week?",
+        "hi": "Yeh kaafi common problem hai. Kya aap is hafte ek free demo dekhna chahenge?"},
     "decline_close": {
         "en": "Understood, {name}, thank you for your time. If you ever want to look at it again, we're here. Goodbye!",
         "hi": "Samajh gayi, {name}, aapke samay ke liye shukriya. Kabhi zarurat ho toh hum yahin hain. Goodbye!"},
@@ -350,6 +375,8 @@ _SPEECH_WORDS_HI = [
     (re.compile(r"\bmaafi\b", re.I), "माफ़ी"),
     (re.compile(r"\bmaaf\b", re.I), "माफ़"),
     (re.compile(r"\bshukriya\b", re.I), "शुक्रिया"),
+    (re.compile(r"\bmain\b", re.I), "मैं"),            # "main" = I (not the English word)
+    (re.compile(r"\bis hafte\b", re.I), "इस हफ़्ते"),
 ]
 _EMAIL_IN_TEXT = re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 
