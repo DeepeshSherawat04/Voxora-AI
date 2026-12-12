@@ -41,14 +41,23 @@ _ASK_EN = re.compile(
     r"|english\s+baat", re.I)
 
 
+def _strip_emails(t: str) -> str:
+    """Typed or spoken email addresses are jargon, not a language choice:
+    'rahul dot boss at gmail dot com' must never read as 'switched to English'."""
+    t = re.sub(r"\S*@\S*", " ", t)                                    # typed email
+    t = re.sub(r"\b(?:[\w-]+\s+){1,5}dot\s+[\w-]+(?:\s+at\s+[\w-]+(?:\s+dot\s+[\w-]+){0,2})?\b", " ", t)  # spoken email
+    return t
+
+
 def next_language(text: str, current: str, sticky: bool = False) -> str:
     """Language for this turn. Short answers never flip the language.
 
     A 5+ word sentence with zero Hindi words IS a genuine switch (even when the
     customer locked Hindi) - but "yes", "ok", "7", "haan" never flip anything,
-    and neither does the implicit English inside a mixed sentence.
+    and neither does the implicit English inside a mixed sentence, nor an
+    email address (typed or spoken), which is jargon and not a language choice.
     """
-    t = (text or "").lower()
+    t = _strip_emails((text or "").lower())
     if _ASK_HI.search(t):
         return "hi"
     if _ASK_EN.search(t):

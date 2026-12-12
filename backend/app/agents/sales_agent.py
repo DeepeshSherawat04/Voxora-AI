@@ -97,10 +97,12 @@ USE_CASES = {
 
 # ------------------------------------------------------------------------------------
 # yes / no / done / acknowledgement detectors (Hinglish + Devanagari aware)
+# The danda (\u0964) and double danda (\u0965) count as punctuation, not as letters,
+# so "HAAN।" matches while "happy" / "haanji" still do not.
 # ------------------------------------------------------------------------------------
-_R = r"(?![\w\u0900-\u097F])"
+_R = r"(?![\w\u0900-\u0963\u0966-\u097F])"
 _LEAD = r"^[\s.,!?'\"-]*(?:(?:bhai|yaar|sir|madam|boss)[\s,]+)?"
-_PUNCT = r"[\s.,!?'\"-]*"
+_PUNCT = r"[\s.,!?'\"\u0964\u0965-]*"
 
 YES_RE = re.compile(
     _LEAD + r"(?:yes|yeah|yep|yup|sure|ok|okay|haan|haa|ha|han ji|hanji|ji haan|ji|bilkul|i am|i do|"
