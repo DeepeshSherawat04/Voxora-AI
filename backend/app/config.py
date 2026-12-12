@@ -29,14 +29,14 @@ class Settings(BaseSettings):
     SARVAM_API_KEY: str = ""
     SARVAM_TTS_MODEL: str = "bulbul:v4-flash"
 
-    # --- Voice: Aparna ---
+    # --- Voice: Sanchita ---
     # v4-flash speakers are lowercase persona IDs (name_lang_style); "Neha" or
     # any capitalized / v3-style name returns HTTP 400.
-    # Aparna is Sarvam's top-ranked female persona for Hindi customer/sales
+    # Sanchita is Sarvam's top-ranked female persona for Hindi customer/sales
     # calls and a top pick for English too. The language tag in the ID is not
     # a restriction, so the same voice speaks en-IN and hi-IN.
-    SARVAM_TTS_SPEAKER: str = "aparna_hi_customer"      # en-IN replies
-    SARVAM_TTS_SPEAKER_HI: str = "aparna_hi_customer"   # hi-IN replies
+    SARVAM_TTS_SPEAKER: str = "sanchita_en_companion"      # en-IN replies
+    SARVAM_TTS_SPEAKER_HI: str = "sanchita_en_companion"   # hi-IN replies
 
     # Language codes per reply language (tts.py picks via _voice_for(lang)).
     SARVAM_LANGUAGE: str = "en-IN"
