@@ -349,6 +349,7 @@ export function useCall(onCallEnded) {
       pre: [], preSamples: 0,             // gate pre-roll
       ring: [], ringSamples: 0,           // barge-in lead-in while the agent talks
       speakMs: 0, voicedMs: 0, echoPeak: 0,
+      holdVoicedMs: 0,                    // voice heard DURING the resume hold (instant "haan" cancels it)
     };
     const resetBarge = () => {
       bd.ring = []; bd.ringSamples = 0; bd.speakMs = 0; bd.voicedMs = 0; bd.echoPeak = 0;
@@ -372,13 +373,23 @@ export function useCall(onCallEnded) {
 
       if (mutedRef.current) {
         resetGate(); resetBarge();
+        bd.holdVoicedMs = 0;
         return;
       } else if (performance.now() < holdUntilRef.current) {
         resetGate(); resetBarge();
+        // The hold swallows the agent's tail echo — but a customer answering
+        // instantly ("haan") cancels it. Echo decay can't sustain 120 ms of voice.
+        if (rms > Math.max(bd.floor * 4, 0.012)) {
+          bd.holdVoicedMs += dtMs;
+          if (bd.holdVoicedMs >= 120) holdUntilRef.current = 0;
+        } else {
+          bd.holdVoicedMs = 0;
+        }
         emit(silence());
       } else if (speakingRef.current) {
         // Agent is talking. Send SILENCE to STT (so its own voice isn't transcribed) but watch the
         // mic locally: if the customer keeps talking over the agent, that is an interruption.
+        bd.holdVoicedMs = 0;
         resetGate();
         bd.ring.push(i16);
         bd.ringSamples += i16.length;
@@ -405,6 +416,7 @@ export function useCall(onCallEnded) {
 
         if (interrupted) {
           // ---- INTERRUPTION: cut the agent off and start listening immediately ----
+          console.info("[barge-in] customer interrupted the agent");
           stopAudio();
           doneSpeaking();
           holdUntilRef.current = 0;                      // no echo hold: the customer IS talking
@@ -416,6 +428,7 @@ export function useCall(onCallEnded) {
         }
 
       } else {
+        bd.holdVoicedMs = 0;
         resetBarge();
         if (!NOISE_GATE_ENABLED) {
           if (rms < bd.floor * 2 + 0.002) bd.floor = bd.floor * 0.97 + rms * 0.03;

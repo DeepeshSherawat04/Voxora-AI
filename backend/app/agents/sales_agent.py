@@ -19,14 +19,24 @@ from typing import List
 
 import groq
 
-from app.agents.situations import (HI_FORCE, SITUATION_NOTES, detect_situation, language_note,
-                                   localize, looks_english, next_language, pick_language, say)
+from app.agents.situations import (HI_FORCE, SITUATION_NOTES, detect_situation, hindi_score,
+                                   language_note, localize, looks_english, next_language,
+                                   pick_language, say)
 from app.langchain_core.chains import run_reply, run_summary
 from app.models.schemas import CallSummary
 
 MAX_TURNS = 14  # safety valve: agent steers to a close after this
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def normalize_spoken_email(text: str) -> str:
+    """'R A H U L dot B O S S at gmail dot com' -> 'rahul.boss@gmail.com'"""
+    t = (text or "").lower()
+    t = re.sub(r"\bdot\b", ".", t)
+    t = re.sub(r"\bat\b", "@", t)
+    t = re.sub(r"\s+", "", t)
+    return t
 
 # ------------------------------------------------------------------------------------
 # Facts pulled out of what the customer says (cheap regex, no LLM call)
@@ -615,10 +625,30 @@ class SalesAgent:
         return ""
 
     def _is_repeat(self, reply: str) -> bool:
-        """True if the reply is the same as, or nearly the same as, one of the last 3 agent lines."""
+        """Same as before, plus: re-asking an earlier question (even paraphrased) counts."""
         r = reply.strip().lower()
-        recent = [m["content"].strip().lower() for m in self.history if m["role"] == "assistant"][-3:]
-        return any(r == s or difflib.SequenceMatcher(None, r, s).ratio() > 0.8 for s in recent)
+        recent = [m["content"].strip().lower() for m in self.history
+                  if m["role"] == "assistant"][-3:]
+        if any(r == s or difflib.SequenceMatcher(None, r, s).ratio() > 0.7 for s in recent):
+            return True
+        STOP = {"kya", "aap", "the", "a", "is", "are", "do", "does", "would", "like", "to",
+                "know", "about", "mein", "me", "hai", "hain", "ka", "ki", "ke", "ko", "aur"}
+
+        def qsig(s):
+            m = re.search(r"(.*)\?", s)
+            if not m:
+                return ""
+            return " ".join(w for w in re.sub(r"[^a-z0-9 ]", "", m.group(1)).split()
+                            if w not in STOP)
+
+        sig = qsig(r)
+        if sig:
+            for m in self.history:
+                if m["role"] == "assistant":
+                    prev = qsig(m["content"].strip().lower())
+                    if prev and difflib.SequenceMatcher(None, sig, prev).ratio() > 0.6:
+                        return True
+        return False
 
     def _progress_reply(self, text: str) -> str:
         """The model repeated itself twice: move the call forward in code instead."""
@@ -650,7 +680,7 @@ class SalesAgent:
         self.turn_count += 1
         t = customer_text.strip()
         # The raw address NEVER reaches the model or the history.
-        found = EMAIL_RE.search(customer_text)
+        found = EMAIL_RE.search(normalize_spoken_email(customer_text)) or EMAIL_RE.search(customer_text)
         new_email = found.group(0).strip() if found else ""
         history_text = EMAIL_RE.sub("[email address provided]", customer_text)
 
@@ -682,6 +712,14 @@ class SalesAgent:
             reply, end_call = scripted
             return self._commit(history_text, reply, end_call)
 
+        # once every fact is known and the email is confirmed, the close is deterministic:
+        # do not let the model drift back into discovery and re-ask old questions
+        f = self.facts
+        if (self.stage is None and not self.situation and self.email_confirmed
+                and f.get("current_tool") and f.get("team_size") and f.get("pains")
+                and (f.get("wants_demo") or f.get("asked_price"))):
+            self.stage = "anything_else"
+
         # ---- the model writes this reply ----
         reask, self._reask = self._reask, False
         note = language_note(self.lang)
@@ -694,10 +732,10 @@ class SalesAgent:
                      "Move forward with ONE new point or ONE new question.")
 
         reply = self._ask_llm(history_text, note)
-        if reply and self.lang == "hi" and looks_english(reply):
+        if reply and self.lang == "hi" and looks_english(reply) and hindi_score(reply) < 3:
             retry = self._ask_llm(history_text, note + HI_FORCE)
-            if retry and not looks_english(retry):
-                reply = retry
+            if retry and (not looks_english(retry) or hindi_score(retry) >= hindi_score(reply)):
+                reply = retry          # keep the BETTER attempt, not blindly the first
         if reply and self._is_repeat(reply):
             retry = self._ask_llm(history_text, REPEAT_NOTE + note)
             reply = retry if (retry and not self._is_repeat(retry)) else self._progress_reply(history_text)

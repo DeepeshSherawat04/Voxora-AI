@@ -12,7 +12,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 
-from app.agents.sales_agent import SalesAgent
+from app.agents.sales_agent import SalesAgent, normalize_spoken_email
 from app.auth import current_user, ws_user          # login checks
 from app.config import settings
 from app.models.database import Call, Message, SessionLocal
@@ -39,9 +39,11 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
 def _find_email(texts) -> str:
-    """Fallback: first email address the customer typed/said during the call."""
+    """Fallback: first email address the customer typed/said during the call.
+    Spoken forms ('rahul dot boss at gmail dot com') are normalised first."""
     for t in texts:
-        m = _EMAIL_RE.search(t or "")
+        m = (_EMAIL_RE.search(normalize_spoken_email(t or ""))
+             or _EMAIL_RE.search(t or ""))
         if m:
             return m.group(0)
     return ""
@@ -374,6 +376,10 @@ async def call_socket(websocket: WebSocket):
             elif mtype == "audio_chunk":
                 if live_stt:
                     live_stt.push(msg.get("audio") or "")
+
+            elif mtype == "interrupt":
+                # the customer spoke over Aria's audio; the frontend has already stopped playback
+                logger.info("barge-in: customer interrupted AI playback")
 
             # ---------- end ----------
             elif mtype == "end_call":

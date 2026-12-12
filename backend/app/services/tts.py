@@ -1,8 +1,12 @@
 # backend/app/services/tts.py
 """Sarvam AI Text-to-Speech (Bulbul).
 
-  * `lang` ("hi" for Hinglish, anything else for English) picks the voice language. It is sent by the
-    browser with every request, and it does NOT read SARVAM_LANGUAGE (that setting is for STT only).
+  * `lang` ("hi" for Hinglish, anything else for English) picks the voice: `_voice_for()` returns
+    the (speaker, language_code) pair for the reply's language, so Hinglish replies never come
+    out of an English-tuned voice. Hindi uses SARVAM_TTS_SPEAKER_HI + SARVAM_LANGUAGE_HI
+    (optional .env settings; falls back to the normal speaker / hi-IN with a warning).
+    `lang` is sent by the browser with every request; it does NOT read SARVAM_LANGUAGE
+    (that setting is for STT only).
   * Emails are spoken as "z at gmail dot com"; the text shown on screen is unchanged.
   * A little silence is added before and after each clip, so no first or last word is clipped.
 """
@@ -27,6 +31,17 @@ def _client() -> SarvamAI:
     if not settings.SARVAM_API_KEY:
         raise RuntimeError("SARVAM_API_KEY is missing in backend/.env")
     return SarvamAI(api_subscription_key=settings.SARVAM_API_KEY)
+
+
+def _voice_for(lang: str | None) -> tuple[str, str]:
+    """(speaker, target_language_code) for this reply's language."""
+    if (lang or "").lower().startswith("hi"):
+        speaker = getattr(settings, "SARVAM_TTS_SPEAKER_HI", None) or settings.SARVAM_TTS_SPEAKER
+        if not getattr(settings, "SARVAM_TTS_SPEAKER_HI", None):
+            logger.warning("SARVAM_TTS_SPEAKER_HI not set — Hindi replies use the English voice")
+        language = getattr(settings, "SARVAM_LANGUAGE_HI", None) or "hi-IN"
+        return speaker, language
+    return settings.SARVAM_TTS_SPEAKER, "en-IN"
 
 
 def _merge_wavs(chunks: list[bytes]) -> bytes:
@@ -78,25 +93,14 @@ def _pad_wav(wav: bytes, lead_ms: int = 150, tail_ms: int = 300) -> bytes:
         return wav
 
 
-def _tts_language(lang: str | None) -> str:
-    """'hi' (Hinglish) -> Hindi voice settings, anything else -> Indian English."""
-    return "hi-IN" if (lang or "").lower().startswith("hi") else "en-IN"
-
-
-def _speaker(lang: str | None) -> str:
-    """Optional SARVAM_TTS_SPEAKER_HI in .env for a different Hindi voice; else the normal speaker."""
-    if (lang or "").lower().startswith("hi"):
-        return getattr(settings, "SARVAM_TTS_SPEAKER_HI", None) or settings.SARVAM_TTS_SPEAKER
-    return settings.SARVAM_TTS_SPEAKER
-
-
 def synthesize(text: str, lang: str | None = None) -> bytes:
     """Synthesize text -> WAV audio bytes. `lang` is 'hi' or 'en' (sent by the browser)."""
+    speaker, language = _voice_for(lang)
     response = _client().text_to_speech.convert(
-        language_code=_tts_language(lang),
+        language_code=language,
         text=_speakable(text),
         model=settings.SARVAM_TTS_MODEL,
-        speaker=_speaker(lang),
+        speaker=speaker,
     )
     audios = getattr(response, "audios", None)
     if not audios:

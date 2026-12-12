@@ -1,3 +1,4 @@
+# situations.py
 """Language + situation handling for Aria (backend/app/agents/situations.py).
 
 Cheap regex only, no LLM calls. Provides:
@@ -41,10 +42,11 @@ _ASK_EN = re.compile(
 
 
 def next_language(text: str, current: str, sticky: bool = False) -> str:
-    """Language for this turn. A one-word answer never flips the language.
+    """Language for this turn. Short answers never flip the language.
 
-    sticky=True means the customer explicitly chose Hindi, so we only go back to English
-    when they ask for it.
+    A 5+ word sentence with zero Hindi words IS a genuine switch (even when the
+    customer locked Hindi) - but "yes", "ok", "7", "haan" never flip anything,
+    and neither does the implicit English inside a mixed sentence.
     """
     t = (text or "").lower()
     if _ASK_HI.search(t):
@@ -58,7 +60,7 @@ def next_language(text: str, current: str, sticky: bool = False) -> str:
     weak = sum(w in _HI_WEAK for w in words)
     if strong >= 2 or (strong >= 1 and strong + weak >= 2):
         return "hi"
-    if current == "hi" and not sticky and len(words) >= 5 and strong + weak == 0:
+    if current == "hi" and len(words) >= 5 and strong + weak == 0:
         return "en"                      # clearly back to English
     return current
 
@@ -100,13 +102,21 @@ _HI_REPLY_WORDS = _HI_STRONG | _HI_WEAK | {
     "liye", "karna", "karenge", "karegi", "sakte", "sakti", "dungi", "denge", "jayega", "jayenge",
     "chahenge", "chahte", "chahta", "jaanna", "bahut", "aasan", "naam", "shukriya", "zaroor", "bilkul",
     "gayi", "hoon", "apne", "iss", "wo", "woh", "yeh", "ye", "aapse", "samjha", "samjhe", "dekhna",
-    "dekhenge", "kaam", "kaafi", "wahi", "isliye", "agar", "matlab", "jaise", "poochhiye", "bataiye"}
+    "dekhenge", "kaam", "kaafi", "wahi", "isliye", "agar", "matlab", "jaise", "poochhiye", "bataiye",
+    "main", "hun", "apka", "apki", "apke", "karta", "karti", "hote", "hoti",
+    "jaata", "jaati", "bolta", "bolti", "rehta", "rehti", "rehte"}
 
 
 def looks_english(reply: str) -> bool:
     """True if a reply of 4+ words contains no Hindi/Hinglish word at all."""
     words = re.findall(r"[a-z']+", (reply or "").lower())
     return len(words) >= 4 and not any(w in _HI_REPLY_WORDS for w in words)
+
+
+def hindi_score(text: str) -> int:
+    """How many Hindi/Hinglish words a reply contains (for picking the better draft)."""
+    words = re.findall(r"[a-z']+", (text or "").lower())
+    return sum(w in _HI_REPLY_WORDS for w in words)
 
 
 HI_FORCE = ("\nYOUR LAST DRAFT WAS IN ENGLISH. Rewrite it now in natural spoken Hinglish "
