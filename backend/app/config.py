@@ -25,19 +25,20 @@ class Settings(BaseSettings):
     ALLOWED_EMAILS: str = ""
 
     # Sarvam AI (TTS now, STT next)
+        # Sarvam AI (TTS now, STT next)
     SARVAM_API_KEY: str = ""
     SARVAM_TTS_MODEL: str = "bulbul:v4-flash"
 
-    # --- Voice: Neha ---
-    # Neha is a multilingual Bulbul voice: she speaks BOTH en-IN and hi-IN, so
-    # English and Hinglish replies come out of the same voice (same "person").
-    # She is used for every reply regardless of lang; SARVAM_TTS_SPEAKER_HI only
-    # exists as an escape hatch if you ever want a different Hindi voice.
-    SARVAM_TTS_SPEAKER: str = "Neha"                    # en-IN voice
-    SARVAM_TTS_SPEAKER_HI: str = "Neha"                 # hi-IN voice (same multilingual speaker)
+    # --- Voice: Aparna ---
+    # v4-flash speakers are lowercase persona IDs (name_lang_style); "Neha" or
+    # any capitalized / v3-style name returns HTTP 400.
+    # Aparna is Sarvam's top-ranked female persona for Hindi customer/sales
+    # calls and a top pick for English too. The language tag in the ID is not
+    # a restriction, so the same voice speaks en-IN and hi-IN.
+    SARVAM_TTS_SPEAKER: str = "aparna_hi_customer"      # en-IN replies
+    SARVAM_TTS_SPEAKER_HI: str = "aparna_hi_customer"   # hi-IN replies
 
     # Language codes per reply language (tts.py picks via _voice_for(lang)).
-    # SARVAM_LANGUAGE is the STT/default code; per-reply lang never reads it.
     SARVAM_LANGUAGE: str = "en-IN"
     SARVAM_LANGUAGE_HI: str = "hi-IN"
     SARVAM_STT_MODEL: str = "saaras:v4"
